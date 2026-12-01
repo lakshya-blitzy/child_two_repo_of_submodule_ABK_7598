@@ -120,11 +120,37 @@ test('T2 refuses every credential that matches no registry entry', async () => {
 
 test('T3 answers an unentitled caller exactly as it answers an unknown identifier', async () => {
   await withServer(async (baseUrl) => {
+    // A non-owner's answer must be the same whether the record is still created or already
+    // dispatched, so the refusal is compared with the unknown identifier in both states.
     const shipment = await createShipment(baseUrl, TOKEN_A);
     // Both requests authenticate as caller B, so ownership is the only difference between them.
     const foreign = await fetchShipment(baseUrl, shipment.id, auth(TOKEN_B));
     const unknown = await fetchShipment(baseUrl, MISSING_ID, auth(TOKEN_B));
     await assertRefusedLikeUnknown(foreign, unknown);
+
+    // Dispatch moves the record into its second state, where the owner's read must still carry
+    // exactly the public fields, now including the carrier the dispatch wrote.
+    const dispatched = await dispatchShipment(baseUrl, shipment.id, auth(TOKEN_A));
+    assert.equal(dispatched.status, 200);
+    const readAsOwner = await fetchShipment(baseUrl, shipment.id, auth(TOKEN_A));
+    assert.equal(readAsOwner.status, 200);
+    const ownerBody = await readAsOwner.json();
+    assert.deepEqual(ownerBody, {
+      id: shipment.id,
+      sku: shipment.sku,
+      quantity: shipment.quantity,
+      destination: shipment.destination,
+      status: 'dispatched',
+      carrier: 'standard',
+    });
+    assert.equal(Object.hasOwn(ownerBody, 'owner'), false);
+
+    // The same unentitled caller on the same record in its dispatched state must be answered
+    // exactly as an unknown identifier is: an ownership comparison that only applies while the
+    // record is created would serve this record to caller B here.
+    const foreignAfterDispatch = await fetchShipment(baseUrl, shipment.id, auth(TOKEN_B));
+    const unknownAfterDispatch = await fetchShipment(baseUrl, MISSING_ID, auth(TOKEN_B));
+    await assertRefusedLikeUnknown(foreignAfterDispatch, unknownAfterDispatch);
   });
 });
 
@@ -156,6 +182,24 @@ test('T5 issues identifiers that cannot be walked', async () => {
       assert.doesNotMatch(shipment.id, SEQUENTIAL_ID_PATTERN);
     }
     assert.notEqual(first.id, second.id);
+
+    // Neither equal nor consecutive: a counter produces a pair with the same stem whose numeric
+    // run is one step apart (SHP-1 then SHP-2, and SHP-9 then SHP-10 across the length change),
+    // which is what this refuses. An identifier with no trailing numeric run has no order in
+    // which two of them could be consecutive, and a v4 uuid pair matching in every character but
+    // a final digit run does not occur in practice, so the check does not rest on random digits.
+    const splitId = (id) => {
+      const match = /^(.*?)(\d+)$/.exec(id);
+      return match ? { stem: match[1], digits: Number(match[2]) } : null;
+    };
+    const firstParts = splitId(first.id);
+    const secondParts = splitId(second.id);
+    const oneStepApart =
+      firstParts !== null &&
+      secondParts !== null &&
+      firstParts.stem === secondParts.stem &&
+      Math.abs(firstParts.digits - secondParts.digits) === 1;
+    assert.equal(oneStepApart, false, 'successive identifiers form a one-step numeric progression');
   });
 });
 
@@ -194,6 +238,9 @@ test('T6 protects dispatch with the same credential and ownership decision as th
 
 test('T7 refuses a non-owner dispatch of a dispatched record as 404 rather than 409', async () => {
   await withServer(async (baseUrl) => {
+    // This record is already dispatched, and a non-owner's answer must be the same whether the
+    // record is created or dispatched: both the dispatch and the read of it are compared with an
+    // unknown identifier.
     const shipment = await createShipment(baseUrl, TOKEN_A);
     const dispatched = await dispatchShipment(baseUrl, shipment.id, auth(TOKEN_A));
     assert.equal(dispatched.status, 200);
@@ -204,6 +251,12 @@ test('T7 refuses a non-owner dispatch of a dispatched record as 404 rather than 
     assert.notEqual(foreign.status, 409);
     const unknown = await dispatchShipment(baseUrl, MISSING_ID, auth(TOKEN_B));
     await assertRefusedLikeUnknown(foreign, unknown);
+
+    // Reading the dispatched record is refused the same way, so an ownership comparison made
+    // conditional on the record still being created would be caught here rather than pass.
+    const foreignRead = await fetchShipment(baseUrl, shipment.id, auth(TOKEN_B));
+    const unknownRead = await fetchShipment(baseUrl, MISSING_ID, auth(TOKEN_B));
+    await assertRefusedLikeUnknown(foreignRead, unknownRead);
   });
 });
 
@@ -278,5 +331,42 @@ test('T10 takes ownership from the verified credential, not from the request bod
       destination: shipment.destination,
       status: 'created',
     });
+
+    // Only the Authorization header is read and a caller id never travels on the request, so a
+    // header naming another caller changes nothing: caller A is still served its own record.
+    const asAWithForeignHeaders = await fetchShipment(baseUrl, shipment.id, {
+      ...auth(TOKEN_A),
+      'x-caller': 'warehouse-b',
+      'x-user': 'warehouse-b',
+    });
+    assert.equal(asAWithForeignHeaders.status, 200);
+    const headerBody = await asAWithForeignHeaders.json();
+    assert.deepEqual(headerBody, {
+      id: shipment.id,
+      sku: shipment.sku,
+      quantity: shipment.quantity,
+      destination: shipment.destination,
+      status: 'created',
+    });
+    assert.equal(Object.hasOwn(headerBody, 'owner'), false);
+
+    // Naming the owner in a header does not upgrade an unentitled credential: caller B is still
+    // refused with the unknown-identifier body rather than served as caller A.
+    const asBWithOwnerHeaders = await fetchShipment(baseUrl, shipment.id, {
+      ...auth(TOKEN_B),
+      'x-caller': 'warehouse-a',
+      'x-user': 'warehouse-a',
+    });
+    assert.equal(asBWithOwnerHeaders.status, 404);
+    assert.deepEqual(await asBWithOwnerHeaders.json(), NOT_FOUND);
+
+    // The dispatch route resolves the caller from the same verified credential, so a header
+    // naming another caller leaves the owner's dispatch working and attributed to caller A.
+    const dispatchedWithHeaders = await dispatchShipment(baseUrl, shipment.id, {
+      ...auth(TOKEN_A),
+      'x-caller': 'warehouse-b',
+    });
+    assert.equal(dispatchedWithHeaders.status, 200);
+    assert.equal((await dispatchedWithHeaders.json()).status, 'dispatched');
   });
 });
