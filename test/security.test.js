@@ -2,9 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const app = require('../src/server');
 
-// The caller registry is read from the process environment per request rather than at import,
-// so assigning it here configures the app that has already been required, and T9 relies on the
-// same property to empty it mid-run. Both tokens are test-only values.
+// The caller registry is read from the process environment and parsed per request, so assigning
+// it here configures the app that has already been required, and T9 relies on the same property
+// to empty it mid-run. Both tokens are test-only values.
 process.env.WAREHOUSE_API_KEYS = 'warehouse-a:token-a,warehouse-b:token-b';
 
 const TOKEN_A = 'token-a';

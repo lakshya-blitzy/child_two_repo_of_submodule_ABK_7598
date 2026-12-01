@@ -6,86 +6,25 @@ app.use(express.json());
 const inventory = new Map();
 const shipments = new Map();
 
-// Parsed per request rather than once at import: the caller registry is the process
+// The registry the routes authenticate against is parsed per request from the process
 // environment's WAREHOUSE_API_KEYS, and an absent or empty value yields no entries, so the
 // shipment routes refuse every request instead of falling open.
-function inspectApiKeys(raw) {
+function parseApiKeys(raw) {
   const registry = new Map();
-  const problems = [];
-  const warnings = [];
-  if (typeof raw !== 'string' || raw.trim() === '') return { registry, problems, warnings };
-  const tokenOwners = new Map();
-  let position = 0;
+  if (typeof raw !== 'string') return registry;
   for (const entry of raw.split(',')) {
-    position += 1;
     const trimmed = entry.trim();
     if (!trimmed) continue;
+    // A caller id may not contain ':', so everything after the first colon is the token, and a
+    // token that itself contains one is used exactly as written.
     const separator = trimmed.indexOf(':');
-    if (separator === -1) {
-      problems.push(`entry ${position} has no ':' separator; expected callerId:token`);
-      continue;
-    }
+    if (separator === -1) continue;
     const callerId = trimmed.slice(0, separator).trim();
     const token = trimmed.slice(separator + 1).trim();
-    if (!callerId) {
-      problems.push(`entry ${position} has an empty caller id`);
-      continue;
-    }
-    if (!token) {
-      problems.push(`entry ${position} (caller '${callerId}') has an empty token`);
-      continue;
-    }
-    if (registry.has(callerId)) {
-      problems.push(`caller '${callerId}' is registered more than once (entry ${position})`);
-      continue;
-    }
-    if (tokenOwners.has(token)) {
-      problems.push(`entries for callers '${tokenOwners.get(token)}' and '${callerId}' share one token`);
-      continue;
-    }
-    // The Bearer pattern's token class is [^\s,]+, so a token carrying whitespace or a byte
-    // outside printable ASCII can never be presented by any client and must not be stored.
-    if (/\s/.test(token)) {
-      problems.push(`the token for caller '${callerId}' contains whitespace, which an Authorization header cannot present`);
-      continue;
-    }
-    if (!/^[\x21-\x7e]+$/.test(token)) {
-      problems.push(`the token for caller '${callerId}' contains characters outside printable ASCII, which an Authorization header cannot present`);
-      continue;
-    }
-    // A caller id may not contain ':', so a ':' in the token means an entry was written with one
-    // and read back as its prefix; it is reported but the entry is still usable as written.
-    if (token.includes(':')) {
-      warnings.push(`the token for caller '${callerId}' contains ':'; a callerId may not contain ':', so a caller id with a ':' is read as part of the token`);
-    }
+    if (!callerId || !token) continue;
     registry.set(callerId, token);
-    tokenOwners.set(token, callerId);
   }
-  // A value that holds something but yields no usable entry is as unusable as one with a bad
-  // entry, and is reported the same way instead of passing for an intentionally empty registry.
-  if (problems.length === 0 && registry.size === 0) {
-    problems.push('no usable callerId:token entry was found');
-  }
-  // An entry the service cannot use makes the registry unusable rather than silently weaker, so
-  // a mis-typed value refuses every credential instead of authenticating a truncated or
-  // ambiguous one.
-  if (problems.length > 0) return { registry: new Map(), problems, warnings };
-  return { registry, problems, warnings };
-}
-
-function parseApiKeys(raw) {
-  return inspectApiKeys(raw).registry;
-}
-
-// Read once at load only to report it: a registry the service cannot use is logged when it is
-// read instead of being discovered through request-time 401s. This never throws and never exits,
-// because an unusable registry must still start and refuse every shipment operation.
-const startupRegistry = inspectApiKeys(process.env.WAREHOUSE_API_KEYS);
-for (const problem of startupRegistry.problems) {
-  console.warn(`warehouse API keys: ${problem}; no credential is accepted until this is corrected`);
-}
-for (const warning of startupRegistry.warnings) {
-  console.warn(`warehouse API keys: ${warning}`);
+  return registry;
 }
 
 // Anchored, and excluding whitespace and commas from the token, so a joined value such as
@@ -93,22 +32,32 @@ for (const warning of startupRegistry.warnings) {
 const BEARER_PATTERN = /^Bearer +([^\s,]+)$/i;
 
 function authenticate(req, res, next) {
+  // Node keeps only the first of repeated Authorization fields and discards the rest, so a second
+  // credential would be silently ignored: the raw header list is counted instead, and anything
+  // other than exactly one credential field is refused before it can decide who is calling.
+  let credentialFields = 0;
+  for (let index = 0; index < req.rawHeaders.length; index += 2) {
+    if (String(req.rawHeaders[index]).toLowerCase() === 'authorization') credentialFields += 1;
+  }
+  if (credentialFields !== 1) return res.status(401).json({ error: 'unauthorized' });
   const header = req.headers.authorization;
   const match = typeof header === 'string' ? BEARER_PATTERN.exec(header.trim()) : null;
-  // A 401 must carry a challenge (RFC 9110 §15.5.2), so each refusal names the Bearer scheme.
-  if (!match) return res.status(401).set('WWW-Authenticate', 'Bearer').json({ error: 'unauthorized' });
+  if (!match) return res.status(401).json({ error: 'unauthorized' });
   const presented = Buffer.from(match[1], 'utf8');
+  let caller = null;
+  // Every entry is compared and a match is only remembered, so a refusal costs the same work
+  // whether or not one entry matched. timingSafeEqual throws on unequal lengths instead of
+  // returning false, so the byte length is compared first: a throw here would answer 500 and
+  // disclose the expected token length. That per-entry length compare is the residual signal and
+  // it discloses only how many registry tokens share the presented value's length, never a token.
   for (const [callerId, token] of parseApiKeys(process.env.WAREHOUSE_API_KEYS)) {
     const expected = Buffer.from(token, 'utf8');
-    // timingSafeEqual throws on unequal lengths instead of returning false, so the length is
-    // compared first: a throw here would answer 500 and disclose the expected token length.
     if (expected.length !== presented.length) continue;
-    if (crypto.timingSafeEqual(expected, presented)) {
-      req.caller = callerId;
-      return next();
-    }
+    if (crypto.timingSafeEqual(expected, presented)) caller = callerId;
   }
-  return res.status(401).set('WWW-Authenticate', 'Bearer').json({ error: 'unauthorized' });
+  if (caller === null) return res.status(401).json({ error: 'unauthorized' });
+  req.caller = caller;
+  return next();
 }
 
 // The sole construction site for a shipment body. The stored record keeps `owner`, which is
@@ -148,8 +97,8 @@ app.post('/shipments', authenticate, (req, res) => {
     return res.status(400).json({ error: 'quantity must be positive' });
   }
   if (item.quantity < quantity) return res.status(409).json({ error: 'insufficient inventory' });
-  const id = `SHP-${crypto.randomUUID()}`;
   item.quantity -= quantity;
+  const id = `SHP-${crypto.randomUUID()}`;
   const shipment = { id, sku, quantity, destination, status: 'created', owner: req.caller };
   shipments.set(id, shipment);
   return res.status(201).json(publicShipment(shipment));
@@ -176,28 +125,6 @@ app.post('/shipments/:id/dispatch', authenticate, (req, res) => {
   shipment.status = 'dispatched';
   shipment.carrier = req.body.carrier || 'standard';
   return res.json(publicShipment(shipment));
-});
-
-// Express's default handler answers a body the parser rejected with an HTML page carrying the
-// error's stack, so this terminal middleware maps every failure onto the JSON envelope the rest
-// of the service speaks, keeping absolute paths and framework types off the wire.
-app.use((err, _req, res, next) => {
-  // Nothing arrived as an error, or the response is already under way: delegate rather than
-  // dereference, so the handler cannot fail inside itself.
-  if (!err || res.headersSent) return next(err);
-  if (err.type === 'entity.parse.failed') {
-    return res.status(400).json({ error: 'invalid request body' });
-  }
-  if (err.type === 'entity.too.large') {
-    return res.status(413).json({ error: 'request body too large' });
-  }
-  // A client fault the parser classified itself, such as an unsupported charset or content
-  // encoding, keeps its own status under the same envelope; everything else is a server fault
-  // whose detail stays in the process.
-  if (Number.isInteger(err.status) && err.status >= 400 && err.status <= 499) {
-    return res.status(err.status).json({ error: 'invalid request body' });
-  }
-  return res.status(500).json({ error: 'internal server error' });
 });
 
 module.exports = app;
