@@ -12,6 +12,8 @@ An Express service for inventory intake, shipment creation, shipment lookup and 
 ## Authentication
 Shipment operations require a bearer credential. `WAREHOUSE_API_KEYS` holds the caller registry: a comma-separated list of `callerId:token` pairs supplied by the operator at process start, for example `warehouse-a:<high-entropy-secret>,warehouse-b:<high-entropy-secret>`. Each token identifies one caller, and a shipment is reachable only by the caller that created it.
 
+An entry the service cannot use — no `:`, an empty caller id or token, a token containing whitespace or non-ASCII characters, a repeated caller id or a repeated token — makes the whole registry unusable, so the three operations refuse every request and the reason is logged at startup; caller ids and tokens are printable ASCII with no commas, and a caller id may not contain `:`, so everything after the first colon is the token.
+
 Present the token as `Authorization: Bearer <token>`. No other header is read, and the value must be exactly one well-formed credential, so a header carrying two credentials is refused. The credential is required on `POST /shipments`, `GET /shipments/:id` and `POST /shipments/:id/dispatch`; `GET /health`, `GET /inventory` and `POST /inventory` stay open.
 
 A missing, malformed or unrecognised credential is refused with `401 {"error":"unauthorized"}`. An identifier that does not exist and a shipment that belongs to another caller both answer `404 {"error":"shipment not found"}`, deliberately identical so the route does not reveal whether a record exists. A shipment response carries only `id`, `sku`, `quantity`, `destination` and `status`, plus `carrier` once dispatched.
