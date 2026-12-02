@@ -21,8 +21,8 @@ test('health route responds', async () => {
 // `reorderLevel` must be a non-negative integer; `quantity` keeps the non-negative integer rule it
 // already had. The bounds exist because GET /inventory re-serves every stored record on every
 // read, so an unbounded field would be multiplied by the read path. Every refusal answers one
-// constant body that names no field, and every refusal is measured against the store length, so a
-// payload the guard rejects provably writes nothing.
+// constant body that names no field, and every refusal leaves the store exactly as it found it —
+// same records, same size — so a payload the guard rejects provably writes nothing.
 
 // The exported app is required once, so the inventory Map is module-level and shared by every test
 // in this file. Each case that can reach the store carries a sku unique to itself, store state is
@@ -58,8 +58,16 @@ async function getInventory(baseUrl) {
 }
 
 // One refusal contract for every rejected class: the status, the constant body that names no
-// field, and an unchanged store length, because a request the guard refuses must write nothing.
-async function assertRefused(baseUrl, payload) {
+// field, and a store unchanged in both size and contents, because a request the guard refuses must
+// write nothing. A case whose answer depends on store state carries a `setup` payload, posted and
+// proved accepted before the store is read, so the comparison covers the refused post alone. Size
+// alone would not do for such a case: a refused write to the sku the setup just stored would
+// overwrite that record in place and leave the count untouched.
+async function assertRefused(baseUrl, payload, setup) {
+  if (setup) {
+    const created = await postInventory(baseUrl, setup);
+    assert.equal(created.status, 201, `POST /inventory returned ${created.status}: ${created.text}`);
+  }
   const before = await getInventory(baseUrl);
   const { status, text, json } = await postInventory(baseUrl, payload);
   assert.equal(status, 400, `POST /inventory returned ${status}: ${text}`);
@@ -69,6 +77,11 @@ async function assertRefused(baseUrl, payload) {
     after.items.length,
     before.items.length,
     `POST /inventory changed the store from ${before.items.length} to ${after.items.length} records: ${after.text}`,
+  );
+  assert.deepEqual(
+    after.items,
+    before.items,
+    `POST /inventory changed the stored records: ${after.text}`,
   );
 }
 
@@ -127,37 +140,23 @@ const DETECTION_CASES = [
     title: 'a name above the 200-character bound',
     payload: { sku: 'R-LONG', name: 'n'.repeat(201), quantity: 1 },
   },
+  // The clauses must run ahead of the duplicate lookup: this sku is already stored, so only a clause
+  // evaluated before that lookup can answer 400 instead of 409 {"error":"duplicate sku"}, which would
+  // tell the caller the sku exists. A malformed sku cannot prove the order, because a non-string
+  // never matches a stored string key and both orderings answer alike, so the invalid field here is
+  // reorderLevel.
+  {
+    title: 'a negative reorderLevel under an already-stored sku, ahead of the duplicate 409',
+    setup: { sku: 'DUP-1', name: 'Widget', quantity: 1 },
+    payload: { sku: 'DUP-1', name: 'Widget', quantity: 1, reorderLevel: -4 },
+  },
 ];
 
-for (const { title, payload } of DETECTION_CASES) {
+for (const { title, payload, setup } of DETECTION_CASES) {
   test(`POST /inventory refuses ${title}`, async () => {
-    await withServer((baseUrl) => assertRefused(baseUrl, payload));
+    await withServer((baseUrl) => assertRefused(baseUrl, payload, setup));
   });
 }
-
-// The clauses must run ahead of the duplicate lookup: this sku is already stored, so only a clause
-// evaluated before that lookup can answer 400 instead of 409 {"error":"duplicate sku"}, which would
-// tell the caller the sku exists. A malformed sku cannot prove the order, because a non-string
-// never matches a stored string key and both orderings answer alike, so the invalid field here is
-// reorderLevel.
-test('POST /inventory validates the payload before reporting a duplicate sku', async () => {
-  await withServer(async (baseUrl) => {
-    const created = await postInventory(baseUrl, { sku: 'DUP-1', name: 'Widget', quantity: 1 });
-    assert.equal(created.status, 201, `POST /inventory returned ${created.status}: ${created.text}`);
-    const refused = await postInventory(baseUrl, {
-      sku: 'DUP-1',
-      name: 'Widget',
-      quantity: 1,
-      reorderLevel: -4,
-    });
-    assert.equal(refused.status, 400, `POST /inventory returned ${refused.status}: ${refused.text}`);
-    assert.deepEqual(
-      refused.json,
-      { error: 'invalid inventory payload' },
-      `POST /inventory body: ${refused.text}`,
-    );
-  });
-});
 
 // Classes the guard already refused before this contract: they could not be accepted ahead of the
 // change and are not claimed to detect it. They are here so the refusal a client sees today keeps
