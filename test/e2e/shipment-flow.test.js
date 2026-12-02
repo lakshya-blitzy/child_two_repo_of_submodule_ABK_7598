@@ -19,6 +19,11 @@ const REQUEST_TIMEOUT_MS = 5000;
 // Above the internal worst case (10 s readiness + five 5 s requests + 5 s teardown), so this
 // backstop can never pre-empt a bounded failure that reports its own cause.
 const TEST_TIMEOUT_MS = 60000;
+// The service verifies every shipment operation against the caller registry it reads from its
+// own environment, so the harness provisions a throwaway entry and presents the matching
+// bearer token on the three shipment requests. The tokens are test-only values.
+const API_KEYS = 'warehouse-a:token-a,warehouse-b:token-b';
+const AUTH_HEADERS = { authorization: 'Bearer token-a' };
 
 async function startService() {
   // src/index.js logs the PORT value it read rather than the port it bound, so PORT=0 would
@@ -35,7 +40,7 @@ async function startService() {
   const baseUrl = `http://127.0.0.1:${port}`;
   const child = spawn(process.execPath, [ENTRY], {
     cwd: SERVICE_ROOT,
-    env: { ...process.env, PORT: String(port) },
+    env: { ...process.env, PORT: String(port), WAREHOUSE_API_KEYS: API_KEYS },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -164,7 +169,7 @@ test('operator receives stock, reserves it in a shipment, dispatches it and read
 
       const shipmentResponse = await fetch(`${baseUrl}/shipments`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...AUTH_HEADERS },
         body: JSON.stringify({ sku: 'SKU-1', quantity: 4, destination: 'Berlin' }),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       }).catch((error) => {
@@ -177,15 +182,26 @@ test('operator receives stock, reserves it in a shipment, dispatches it and read
         `POST /shipments returned ${shipmentResponse.status}: ${shipmentBody}`,
       );
       const shipment = JSON.parse(shipmentBody);
-      assert.equal(shipment.id, 'SHP-1', `POST /shipments shipment id: ${shipmentBody}`);
+      assert.match(
+        shipment.id,
+        /^SHP-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+        `POST /shipments shipment id: ${shipmentBody}`,
+      );
       assert.equal(shipment.status, 'created', `POST /shipments initial status: ${shipmentBody}`);
+      assert.equal(
+        'owner' in shipment,
+        false,
+        `POST /shipments must not expose the internal owner: ${shipmentBody}`,
+      );
 
-      const dispatchResponse = await fetch(`${baseUrl}/shipments/SHP-1/dispatch`, {
+      const dispatchUrl = `${baseUrl}/shipments/${shipment.id}/dispatch`;
+      const dispatchResponse = await fetch(dispatchUrl, {
         method: 'POST',
+        headers: { ...AUTH_HEADERS },
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       }).catch((error) => {
         throw new Error(
-          `POST /shipments/SHP-1/dispatch failed: ${error.message}`,
+          `POST /shipments/${shipment.id}/dispatch failed: ${error.message}`,
           { cause: error },
         );
       });
@@ -193,22 +209,23 @@ test('operator receives stock, reserves it in a shipment, dispatches it and read
       assert.equal(
         dispatchResponse.status,
         200,
-        `POST /shipments/SHP-1/dispatch returned ${dispatchResponse.status}: ${dispatchBody}`,
+        `POST /shipments/${shipment.id}/dispatch returned ${dispatchResponse.status}: ${dispatchBody}`,
       );
       const dispatched = JSON.parse(dispatchBody);
       assert.equal(dispatched.status, 'dispatched', `dispatch response status: ${dispatchBody}`);
       assert.equal(dispatched.carrier, 'standard', `dispatch response carrier: ${dispatchBody}`);
 
-      const shipmentReadResponse = await fetch(`${baseUrl}/shipments/SHP-1`, {
+      const shipmentReadResponse = await fetch(`${baseUrl}/shipments/${shipment.id}`, {
+        headers: { ...AUTH_HEADERS },
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       }).catch((error) => {
-        throw new Error(`GET /shipments/SHP-1 failed: ${error.message}`, { cause: error });
+        throw new Error(`GET /shipments/${shipment.id} failed: ${error.message}`, { cause: error });
       });
       const shipmentReadBody = await shipmentReadResponse.text();
       assert.equal(
         shipmentReadResponse.status,
         200,
-        `GET /shipments/SHP-1 returned ${shipmentReadResponse.status}: ${shipmentReadBody}`,
+        `GET /shipments/${shipment.id} returned ${shipmentReadResponse.status}: ${shipmentReadBody}`,
       );
       const persistedShipment = JSON.parse(shipmentReadBody);
       assert.equal(persistedShipment.status, 'dispatched', `read-back status: ${shipmentReadBody}`);
