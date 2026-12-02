@@ -16,13 +16,17 @@ test('health route responds', async () => {
   }
 });
 
-// Everything below pins the POST /inventory payload contract its guard enforces: `sku` must be a
-// string of at most 64 characters and `name` one of at most 200, each non-empty once trimmed, and
-// `reorderLevel` must be a non-negative integer; `quantity` keeps the non-negative integer rule it
-// already had. The bounds exist because GET /inventory re-serves every stored record on every
-// read, so an unbounded field would be multiplied by the read path. Every refusal answers one
-// constant body that names no field, and every refusal leaves the store exactly as it found it —
-// same records, same size — so a payload the guard rejects provably writes nothing.
+// A request the service accepts but never answers must fail the test that issued it rather than
+// stall the runner for the whole file, so every request these helpers send carries its own bound.
+const REQUEST_TIMEOUT_MS = 5000;
+
+// Everything below that concerns the payload guard pins the POST /inventory contract that guard
+// enforces: `sku` must be a string of at most 64 characters and `name` one of at most 200, each
+// non-empty once trimmed, and `reorderLevel` and `quantity` must both be non-negative integers.
+// The bounds exist because GET /inventory re-serves every stored record on every read, so an
+// unbounded field would be multiplied by the read path. Every guard refusal answers the one
+// constant body that names no field, and leaves the store exactly as it found it — same records,
+// same size — so a payload the guard rejects provably writes nothing.
 
 // The exported app is required once, so the inventory Map is module-level and shared by every test
 // in this file. Each case that can reach the store carries a sku unique to itself, store state is
@@ -45,13 +49,16 @@ async function postInventory(baseUrl, payload) {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const text = await response.text();
   return { status: response.status, text, json: JSON.parse(text) };
 }
 
 async function getInventory(baseUrl) {
-  const response = await fetch(`${baseUrl}/inventory`);
+  const response = await fetch(`${baseUrl}/inventory`, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
   const text = await response.text();
   assert.equal(response.status, 200, `GET /inventory returned ${response.status}: ${text}`);
   return { text, items: JSON.parse(text) };
@@ -85,10 +92,9 @@ async function assertRefused(baseUrl, payload, setup) {
   );
 }
 
-// The classes the guard must refuse that the handler accepted before this contract existed. Each
-// payload is complete — every other field is valid — so only the clause under test can turn it into
-// a 400. A case whose invalid field is `sku` needs no unique key and cannot have one: it is refused
-// before the store is consulted, so it creates no key and matches none.
+// Cases refused by the clause under test alone: every other field is valid, so no other clause can
+// turn the payload into a 400. A case whose invalid field is `sku` needs no unique key and cannot
+// have one: it is refused before the store is consulted, so it creates no key and matches none.
 const DETECTION_CASES = [
   { title: 'an array sku', payload: { sku: ['A'], name: 'Widget', quantity: 1 } },
   { title: 'an array name', payload: { sku: 'R-ARRAY-N', name: ['W'], quantity: 1 } },
@@ -123,8 +129,8 @@ const DETECTION_CASES = [
     title: 'a fractional reorderLevel',
     payload: { sku: 'R-FLOAT', name: 'Widget', quantity: 1, reorderLevel: 2.5 },
   },
-  // `null` is not `undefined`, so the destructuring default of 5 does not apply to it and
-  // Number.isInteger(null) is false: this is the hole that let an untyped level be stored.
+  // `null` is not `undefined`, so the destructuring default of 5 does not apply to it; the value
+  // reaches the guard, where Number.isInteger(null) is false and the payload is refused.
   {
     title: 'a null reorderLevel',
     payload: { sku: 'R-NULL', name: 'Widget', quantity: 1, reorderLevel: null },
@@ -158,9 +164,8 @@ for (const { title, payload, setup } of DETECTION_CASES) {
   });
 }
 
-// Classes the guard already refused before this contract: they could not be accepted ahead of the
-// change and are not claimed to detect it. They are here so the refusal a client sees today keeps
-// both its status and its body.
+// Classes the field rules reject independently of which clause answers them: they pin both the
+// status and the body a caller receives, not the clause that produces them.
 const REGRESSION_CASES = [
   { title: 'an empty sku', payload: { sku: '', name: 'Widget', quantity: 1 } },
   { title: 'an empty name', payload: { sku: 'G-EMPTY-N', name: '', quantity: 1 } },
@@ -303,6 +308,7 @@ test('POST /inventory leaves a malformed json body to the parser', async () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: '{"sku":',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     const text = await response.text();
     const contentType = response.headers.get('content-type') ?? '';
@@ -316,10 +322,10 @@ test('POST /inventory leaves a malformed json body to the parser', async () => {
   });
 });
 
-// The finding's echo concern: GET /inventory re-serves every stored record to any caller, so the
-// store must never hold a record the guard did not inspect. Every record this file stores is
-// well-typed by construction, so this holds whatever order the cases ran in; the create below only
-// keeps the check from passing on an empty store.
+// GET /inventory re-serves every stored record to any caller, so the store must never hold a
+// record the guard did not inspect. Every record this file stores is well-typed by construction,
+// so this holds regardless of the order the cases run in; the create below only keeps the check
+// from passing on an empty store.
 test('GET /inventory serves only well-typed records', async () => {
   await withServer(async (baseUrl) => {
     const created = await postInventory(baseUrl, {
@@ -339,4 +345,3 @@ test('GET /inventory serves only well-typed records', async () => {
     }
   });
 });
-
