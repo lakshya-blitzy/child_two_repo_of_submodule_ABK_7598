@@ -6,6 +6,15 @@ app.use(express.json());
 const inventory = new Map();
 const shipments = new Map();
 
+const MAX_SKU_LENGTH = 64;
+const MAX_NAME_LENGTH = 200;
+
+// `sku` and `name` share one shape rule with different bounds. A non-string is refused rather
+// than coerced to a string, because that would merge distinct SKUs onto one store key and could
+// turn a caller's object into a well-formed key nobody sent. Private to this module.
+const isBoundedNonEmptyString = (value, max) =>
+  typeof value === 'string' && value.trim().length > 0 && value.length <= max;
+
 // The registry the routes authenticate against is parsed per request from the process
 // environment's WAREHOUSE_API_KEYS, and an absent or empty value yields no entries, so the
 // shipment routes refuse every request instead of falling open.
@@ -78,7 +87,14 @@ app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
 app.post('/inventory', (req, res) => {
   const { sku, name, quantity, reorderLevel = 5 } = req.body;
-  if (!sku || !name || !Number.isInteger(quantity) || quantity < 0) {
+  if (
+    !isBoundedNonEmptyString(sku, MAX_SKU_LENGTH) ||
+    !isBoundedNonEmptyString(name, MAX_NAME_LENGTH) ||
+    !Number.isInteger(quantity) ||
+    quantity < 0 ||
+    !Number.isInteger(reorderLevel) ||
+    reorderLevel < 0
+  ) {
     return res.status(400).json({ error: 'invalid inventory payload' });
   }
   if (inventory.has(sku)) return res.status(409).json({ error: 'duplicate sku' });
