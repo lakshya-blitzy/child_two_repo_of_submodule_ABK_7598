@@ -40,6 +40,13 @@ const EXPECTED_HEADERS = {
   'x-frame-options': 'SAMEORIGIN',
 };
 const HEALTH_BODY = { status: 'ok' };
+// The cleartext request is written as raw bytes rather than through a client library, because the
+// assertion is about what the listener does with plaintext, and a status line in the reply is the
+// one thing a listener that serves only TLS never sends: it answers nothing or an alert record and
+// closes. Bytes a library could have negotiated upward would prove less than bytes that can only
+// be plaintext HTTP.
+const CLEARTEXT_REQUEST = 'GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n';
+const HTTP_STATUS_LINE_PREFIX = 'HTTP/1.';
 
 // The subject the mint step requests, which is what makes the peer certificate provably the one
 // this connection presented rather than the empty object a cleartext reply would leave behind.
@@ -51,14 +58,28 @@ const OPENSSL_SKIP_REASON = 'openssl is not available on this host';
 const OPENSSL_PROBE = spawnSync('openssl', ['version'], { encoding: 'utf8' });
 const OPENSSL_AVAILABLE = OPENSSL_PROBE.status === 0;
 
-// Every variable that decides the transport. The child inherits this process's environment, so a
-// value left set in the shell would otherwise decide what a test observes: they are stripped and
-// then set deliberately by the test that needs them.
-const TLS_VARIABLES = ['TLS_CERT_FILE', 'TLS_KEY_FILE', 'TLS_KEY_PASSPHRASE', 'TLS_ENABLED'];
+// Every variable that decides the child's transport or its request budgets: src/index.js chooses
+// between http and https from the TLS_* pair, and src/security.js reads the limiter settings and the
+// proxy hop count when it is required. The child inherits this process's environment, so a value left
+// set in the shell would otherwise decide what a test observes — an ambient TLS pair moves the child
+// to HTTPS, a low RATE_LIMIT_MAX answers a case with 429s instead of what it asserts, and an inherited
+// hop count changes the key the limiter counts against. They are stripped here and then either stated
+// by spawnService or left at the default src/security.js documents.
+const CHILD_DECIDED_VARIABLES = [
+  'TLS_CERT_FILE',
+  'TLS_KEY_FILE',
+  'TLS_KEY_PASSPHRASE',
+  'TLS_ENABLED',
+  'RATE_LIMIT_WINDOW_MS',
+  'RATE_LIMIT_MAX',
+  'RATE_LIMIT_AUTH_WINDOW_MS',
+  'RATE_LIMIT_AUTH_MAX',
+  'TRUST_PROXY_HOPS',
+];
 
 function childEnv(overrides) {
   const env = { ...process.env };
-  for (const name of TLS_VARIABLES) delete env[name];
+  for (const name of CHILD_DECIDED_VARIABLES) delete env[name];
   return { ...env, ...overrides };
 }
 
@@ -115,9 +136,20 @@ function reservePort() {
 
 async function spawnService(env) {
   const port = await reservePort();
+  // The limiter bounds are stated rather than inherited, at the values src/security.js documents as
+  // its defaults: a global 1000 per minute and 300 per minute on the credential routes, both far above
+  // the handful of requests this file makes, so no case can be throttled by its own run. The case's
+  // own TLS_* values are spread first, so they still reach the child.
   const child = spawn(process.execPath, [ENTRY], {
     cwd: SERVICE_ROOT,
-    env: childEnv({ ...env, PORT: String(port) }),
+    env: childEnv({
+      ...env,
+      PORT: String(port),
+      RATE_LIMIT_WINDOW_MS: '60000',
+      RATE_LIMIT_MAX: '1000',
+      RATE_LIMIT_AUTH_WINDOW_MS: '60000',
+      RATE_LIMIT_AUTH_MAX: '300',
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -198,6 +230,57 @@ function httpsGet(port, requestPath, signal) {
       request.destroy(new Error(`no response within ${REQUEST_TIMEOUT_MS} ms`));
     });
     request.end();
+  });
+}
+
+// A cleartext request over a plain TCP socket, which is the only way to inspect what the listener
+// did with it: fetch's rejection says the request failed, not that a listener ever saw it. Resolves
+// once the connection ends, with whether the TCP connect completed, the bytes received and how the
+// connection ended; a connection that neither closes nor fails within the bound is destroyed and
+// reported, so nothing outlives the case and a silent listener cannot pass as a refusal.
+function sendCleartext(port) {
+  return new Promise((resolve, reject) => {
+    let connected = false;
+    let data = '';
+    let endedBy = null;
+    let settled = false;
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    socket.setEncoding('utf8');
+    const bound = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(
+        new Error(
+          `a cleartext request to port ${port} was neither answered nor closed within ` +
+            `${REQUEST_TIMEOUT_MS} ms`,
+        ),
+      );
+    }, REQUEST_TIMEOUT_MS);
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(bound);
+      socket.destroy();
+      resolve({ connected, data, endedBy });
+    };
+    socket.on('connect', () => {
+      connected = true;
+      socket.write(CLEARTEXT_REQUEST);
+    });
+    socket.on('data', (chunk) => {
+      data += chunk;
+    });
+    // Both endings are collected rather than raised: an orderly close and a reset are equally a
+    // refusal, and the caller needs the bytes more than the reason the socket ended.
+    socket.on('close', () => {
+      endedBy = endedBy === null ? 'close' : endedBy;
+      settle();
+    });
+    socket.on('error', (error) => {
+      endedBy = error.code === undefined ? error.message : error.code;
+      settle();
+    });
   });
 }
 
@@ -400,11 +483,48 @@ test('does not serve plaintext requests on the TLS port',
       // client sees a protocol error or a reset connection. A redirect would itself have to be
       // served in cleartext and would confirm the endpoint, and a resolved response of any status —
       // a 3xx included — would mean the TLS port also answers cleartext.
+      //
+      // The raw bytes are the primary observation, because a rejection alone cannot tell a failed
+      // handshake from a request that never reached a listener at all: a port nothing answers on
+      // rejects the same way. What separates the two is the bytes — a listener that served
+      // cleartext answers with a status line, while a listener that serves only TLS answers nothing
+      // or an alert record and hangs up.
+      const cleartext = await sendCleartext(service.port);
+      // A connection that never completed says nothing about how the listener treats cleartext, so
+      // the refusal has to be one the listening socket itself produced.
+      assert.equal(
+        cleartext.connected,
+        true,
+        `the cleartext request never connected to port ${service.port}: it ended with ` +
+          `${cleartext.endedBy}`,
+      );
+      assert.equal(
+        cleartext.data.includes(HTTP_STATUS_LINE_PREFIX),
+        false,
+        `the TLS port answered a cleartext request with ${JSON.stringify(cleartext.data)}`,
+      );
+      // The same refusal as a client sees it, constrained to a refusal: the request carries its own
+      // bound, whose expiry rejects with a TimeoutError, and an abort rejects with an AbortError —
+      // neither observes the listener, so neither may satisfy this case.
       await assert.rejects(
         () =>
           fetch(`http://127.0.0.1:${service.port}/health`, {
             signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           }),
+        (error) => {
+          assert.notEqual(
+            error.name,
+            'TimeoutError',
+            `the plaintext request reached its own ${REQUEST_TIMEOUT_MS} ms bound instead of being ` +
+              'refused',
+          );
+          assert.notEqual(
+            error.name,
+            'AbortError',
+            'the plaintext request was aborted instead of being refused',
+          );
+          return true;
+        },
         'the TLS port served a plaintext HTTP request: cleartext was answered where only TLS may be',
       );
     } finally {
@@ -455,4 +575,11 @@ test('exits non-zero when only half of the TLS pair is configured',
 
     await assertHalfConfigurationStops({ TLS_CERT_FILE: certPath }, 'TLS_KEY_FILE');
     await assertHalfConfigurationStops({ TLS_KEY_FILE: keyPath }, 'TLS_CERT_FILE');
+    // The same misconfiguration expressed with a blank value instead of a missing one: an
+    // environment file that templates a variable it means to leave out exports an empty or
+    // whitespace-only string, so that side has to read as unset and the pair stop naming the
+    // variable that was actually left out. Treated as configured, the blank side would reach
+    // fs.readFileSync and end the process in an uncaught ENOENT that names no variable at all.
+    await assertHalfConfigurationStops({ TLS_CERT_FILE: ' ', TLS_KEY_FILE: keyPath }, 'TLS_CERT_FILE');
+    await assertHalfConfigurationStops({ TLS_CERT_FILE: certPath, TLS_KEY_FILE: '  ' }, 'TLS_KEY_FILE');
   });

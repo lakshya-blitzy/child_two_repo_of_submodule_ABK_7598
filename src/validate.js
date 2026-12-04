@@ -38,9 +38,14 @@ function containsControlCharacter(characters) {
 }
 
 // Length is counted in characters (code points) so a character outside the basic plane counts
-// once rather than as the two UTF-16 units `String.prototype.length` would report for it.
+// once rather than as the two UTF-16 units `String.prototype.length` would report for it. A code
+// point costs at most two of those units, so the cheap unit count settles the bound first and only a
+// string that can still pass is spread: a body field up to the parser's 100kb bound is refused
+// without an array of one element per character ever being built.
 function isTextField(value, minLength, maxLength) {
   if (typeof value !== 'string') return false;
+  if (value.length < minLength) return false;
+  if (value.length > maxLength * 2) return false;
   const characters = [...value];
   if (characters.length < minLength || characters.length > maxLength) return false;
   return !containsControlCharacter(characters);

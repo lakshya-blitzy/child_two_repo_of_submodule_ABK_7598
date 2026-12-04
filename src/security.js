@@ -6,10 +6,19 @@ const { rateLimit } = require('express-rate-limit');
 // once when it is required. A value re-read per request could only drift away from the middleware
 // that was configured with the earlier one.
 const DEFAULT_TRUST_PROXY_HOPS = 0;
+// A chain longer than this cannot be verified by an operator, and past it the count stops meaning
+// anything: Express's `trust proxy: true` trusts every hop, which makes X-Forwarded-For
+// caller-supplied and the limiter's client-address key spoofable.
+const MAX_TRUST_PROXY_HOPS = 10;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_RATE_LIMIT_MAX = 1_000;
 const DEFAULT_RATE_LIMIT_AUTH_WINDOW_MS = 60_000;
 const DEFAULT_RATE_LIMIT_AUTH_MAX = 300;
+// The largest window the limiter's in-memory store accepts. The store validates windowMs into
+// 1..2**31-1 because it drives its sweep with Node's setInterval, and reports a value outside that
+// range without refusing it — a longer window would load, then sweep every millisecond while the
+// counter it should reset effectively never did.
+const MAX_RATE_LIMIT_WINDOW_MS = 2 ** 31 - 1;
 const HSTS_MAX_AGE_SECONDS = 31_536_000;
 const CORS_MAX_AGE_SECONDS = 600;
 // The only methods this service defines, and the only request headers its routes read.
@@ -19,16 +28,28 @@ const CORS_ALLOWED_HEADERS = ['authorization', 'content-type'];
 // refused in the shape its clients already parse.
 const TOO_MANY_REQUESTS = Object.freeze({ error: 'too many requests' });
 
-// Reads a whole-number setting, accepting it only when it parses to a finite integer of at least
-// `minimum`; anything else falls back to the documented default, so a typo in the environment can
-// never configure a limiter that refuses every request. Windows require a minimum of one because
+// Reads a whole-number setting, accepting it only when the whole trimmed value is a run of decimal
+// digits that lands inside the range the control accepts — `minimum` to `maximum` — and falling
+// back to the documented default for anything else, so neither a typo nor a value the control
+// cannot honour can configure a limiter nobody intended. Windows require a minimum of one because
 // express-rate-limit rejects a zero-length window, while a count may be zero — an operator's
 // deliberate decision to refuse everything rather than a malformed value.
-function readIntegerSetting(raw, fallback, minimum) {
+function readIntegerSetting(raw, fallback, minimum, maximum = Number.MAX_SAFE_INTEGER) {
   if (typeof raw !== 'string') return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < minimum) return fallback;
+  const text = raw.trim();
+  // Number.parseInt would take the leading numeric run of "0x10", "1_000" or "60000ms" and ignore
+  // the rest, turning a typo into a configured value, so the whole string is tested first.
+  if (!/^\d+$/.test(text)) return fallback;
+  const parsed = Number.parseInt(text, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) return fallback;
   return parsed;
+}
+
+// The hop count src/server.js hands to `app.set('trust proxy', ...)`. It exists so the limiter can
+// key on the real client behind a proxy, and deliberately does not gate HSTS: an operator running
+// a plaintext reverse proxy may set hops for keying alone, which must not assert TLS over cleartext.
+function readTrustProxyHops(raw) {
+  return readIntegerSetting(raw, DEFAULT_TRUST_PROXY_HOPS, 0, MAX_TRUST_PROXY_HOPS);
 }
 
 // The allowlist is a comma-separated list of exact origins, trimmed and with empty entries
@@ -49,19 +70,17 @@ function parseAllowedOrigins(raw) {
 // Strict-Transport-Security is an assertion about the transport, so it is emitted only when the
 // operator declares that this process is reachable over TLS — served in-process by src/index.js or
 // terminated by a proxy in front of it. A browser that stores the assertion for a cleartext
-// listener will refuse the working URL for the whole max-age, so anything unset or switched off
-// reads as no TLS.
+// listener will refuse the working URL for the whole max-age, so the switch fails closed: only an
+// explicit yes, in one of the four spellings below, reads as TLS, and everything else — an
+// unset, switched-off, misspelt or unrecognised value alike — reads as no TLS.
 function readTlsEnabled(raw) {
   if (typeof raw !== 'string') return false;
   const value = raw.trim().toLowerCase();
-  return value !== '' && value !== '0' && value !== 'false';
+  return value === '1' || value === 'true' || value === 'yes' || value === 'on';
 }
 
 const allowedOrigins = parseAllowedOrigins(process.env.CORS_ALLOWED_ORIGINS);
-// The hop count src/server.js hands to `app.set('trust proxy', ...)`. It exists so the limiter can
-// key on the real client behind a proxy, and deliberately does not gate HSTS: an operator running
-// a plaintext reverse proxy may set hops for keying alone, which must not assert TLS over cleartext.
-const trustProxyHops = readIntegerSetting(process.env.TRUST_PROXY_HOPS, DEFAULT_TRUST_PROXY_HOPS, 0);
+const trustProxyHops = readTrustProxyHops(process.env.TRUST_PROXY_HOPS);
 const tlsEnabled = readTlsEnabled(process.env.TLS_ENABLED);
 
 // Response-header set for every response the service sends, including its refusals. Every helmet
@@ -142,17 +161,22 @@ function createLimiter(windowMs, limit) {
 
 // Both limiters built from the current environment: a global bound on every route, and a tighter
 // one for the credential-checking shipment routes, which run a whole-registry comparison per request.
+// The instances src/server.js mounts are the ones built at module load below, so a caller that
+// builds its own pair must replace them rather than mount a second set: two sets would count the
+// same client twice and silently reset the bounds the mounted instances enforce.
 function createLimiters() {
   const globalWindowMs = readIntegerSetting(
     process.env.RATE_LIMIT_WINDOW_MS,
     DEFAULT_RATE_LIMIT_WINDOW_MS,
     1,
+    MAX_RATE_LIMIT_WINDOW_MS,
   );
   const globalMax = readIntegerSetting(process.env.RATE_LIMIT_MAX, DEFAULT_RATE_LIMIT_MAX, 0);
   const authWindowMs = readIntegerSetting(
     process.env.RATE_LIMIT_AUTH_WINDOW_MS,
     DEFAULT_RATE_LIMIT_AUTH_WINDOW_MS,
     1,
+    MAX_RATE_LIMIT_WINDOW_MS,
   );
   const authMax = readIntegerSetting(process.env.RATE_LIMIT_AUTH_MAX, DEFAULT_RATE_LIMIT_AUTH_MAX, 0);
 
@@ -173,5 +197,8 @@ module.exports = {
   globalLimiter,
   authLimiter,
   trustProxyHops,
-  tlsEnabled,
+  readIntegerSetting,
+  parseAllowedOrigins,
+  readTlsEnabled,
+  readTrustProxyHops,
 };

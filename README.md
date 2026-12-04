@@ -6,6 +6,8 @@ An Express service for inventory intake, shipment creation, shipment lookup and 
 `npm install`
 `npm start`
 
+Node `18.17.0` or later is required: that floor is what `package.json`'s `engines.node` declares.
+
 `npm start` maps to `node src/server.js`, which builds the app and never binds a port, so it exits without serving anything. That is a pre-existing defect and is left as it is. Launch the entry point directly instead:
 
 ```sh
@@ -17,12 +19,47 @@ WAREHOUSE_API_KEYS='warehouse-a:<high-entropy-secret>' PORT=3000 node src/index.
 ## Existing tests
 `npm test`
 
-The security controls have their own cases: `test/security-headers.test.js` (header set and origin policy), `test/cors-default-allowlist.test.js` (the default-empty allowlist, which is read at startup and so is exercised in a file of its own), `test/rate-limit.test.js` (both bounds and the `429`), `test/validation.test.js` (payload refusals) and `test/tls.test.js` (the TLS listener).
+The security controls have their own cases: `test/security-headers.test.js` (header set and origin policy), `test/cors-default-allowlist.test.js` (the default-empty allowlist, which is read at startup and so is exercised in a file of its own), `test/rate-limit.test.js` (both bounds and the `429`), `test/validation.test.js` (payload refusals) and `test/tls.test.js` (the TLS listener), plus `test/security-config.test.js` (the configuration readers — `readIntegerSetting`, `parseAllowedOrigins`, `readTlsEnabled` and `readTrustProxyHops` — exercised as pure functions of their raw values, together with the export surface of `src/security.js`; it configures no environment and binds nothing).
+
+## Verification commands
+Run these from this folder. The listener a check reads from is the one `## Run` launches: the port is whichever `PORT` the process was given, `3000` being the default, and a TLS listener serves that same port over `https`.
+
+`npm test` runs the suite.
+
+The Node advisory scan cannot run in this folder: the repository carries no lockfile, deliberately, so `npm audit --audit-level=high` stops with `ENOLOCK` instead of scanning. Run it against a scratch copy of the manifest, in a fresh directory outside the repository, and leave the lockfile it writes there:
+
+```sh
+audit_dir=$(mktemp -d) && cp package.json "$audit_dir"/ && (cd "$audit_dir" && npm install --package-lock-only --no-audit && npm audit --audit-level=high)
+```
+
+The pass condition is no vulnerabilities at high or above — zero overall on the resolved tree — and the scratch lockfile is never copied into this repository.
+
+The header cross-check prints the response headers of a `GET`; `-k` on the `https` form accepts the certificate a local TLS run uses. Nothing binds `8443`, so both forms name the port the process was launched on — `3000` at the default:
+
+```sh
+curl -sD - -o /dev/null http://127.0.0.1:3000/health
+curl -skD - -o /dev/null https://127.0.0.1:3000/health
+```
+
+Every header of `## Security headers` should appear, with `Strict-Transport-Security` only on the TLS listener.
+
+The rate-limit cross-check needs a listener launched with a low bound, `RATE_LIMIT_MAX=2`: the requests after the bound answer `429` with `Retry-After` and the `{"error":"too many requests"}` envelope:
+
+```sh
+for i in 1 2 3; do curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/health; done
+curl -s -D - http://127.0.0.1:3000/health
+```
+
+The TLS cross-check handshakes with a listener launched as `## HTTPS` describes — `TLS_CERT_FILE`, `TLS_KEY_FILE` and `TLS_ENABLED=1` — and fails against a plaintext one:
+
+```sh
+openssl s_client -connect 127.0.0.1:3000 -quiet
+```
 
 ## Authentication
 Shipment operations require a bearer credential. `WAREHOUSE_API_KEYS` holds the caller registry: a comma-separated list of `callerId:token` pairs supplied by the operator at process start, for example `warehouse-a:<high-entropy-secret>,warehouse-b:<high-entropy-secret>`. Each token identifies one caller, and a shipment is reachable only by the caller that created it.
 
-Present the token as `Authorization: Bearer <token>`. No other header is read, and a request must carry exactly one well-formed credential, so two credentials — joined in one header or split across two `Authorization` fields — are refused. The credential is required on `POST /shipments`, `GET /shipments/:id` and `POST /shipments/:id/dispatch`; `GET /health`, `GET /inventory` and `POST /inventory` stay open.
+Present the token as `Authorization: Bearer <token>`. No other header identifies the caller, and a request must carry exactly one well-formed credential, so two credentials — joined in one header or split across two `Authorization` fields — are refused. The credential is required on `POST /shipments`, `GET /shipments/:id` and `POST /shipments/:id/dispatch`; `GET /health`, `GET /inventory` and `POST /inventory` stay open.
 
 A missing, malformed or unrecognised credential is refused with `401 {"error":"unauthorized"}`. An identifier that does not exist and a shipment that belongs to another caller both answer `404 {"error":"shipment not found"}`, deliberately identical so the route does not reveal whether a record exists. A shipment response carries only `id`, `sku`, `quantity`, `destination` and `status`, plus `carrier` once dispatched.
 
@@ -31,7 +68,7 @@ If `WAREHOUSE_API_KEYS` is unset, empty, or holds no `callerId:token` entry at a
 New shipments receive `SHP-<uuid>` identifiers, a v4 UUID behind the existing `SHP-` prefix, in place of the previous sequential `SHP-<n>` ids, so the identifier space cannot be walked.
 
 ## Configuration
-Every setting below is read once, when the process starts. Left unset, each one leaves the service behaving as it did before the control existed — except the rate limits, which apply by default, because a control that is off unless configured is not a delivered control. A numeric setting that does not parse as a whole number of at least its minimum falls back to its default rather than configuring a limiter nobody intended.
+Every setting below except `WAREHOUSE_API_KEYS` is read once, when the process starts; the caller registry is re-parsed from the environment on every request, so a rotated token takes effect without a restart. None of the other settings is inert while it is unset: the header set is added to every response, the origin policy runs with an empty allowlist that permits no cross-origin origin, a preflight is answered `204`, `Vary: Origin` is set on every response, and both rate limits apply at their documented values. Only the transport stays cleartext until both TLS paths are supplied. A numeric setting that does not parse as a whole number within the range its control accepts falls back to its default rather than configuring a limiter nobody intended.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -42,18 +79,18 @@ Every setting below is read once, when the process starts. Left unset, each one 
 | `RATE_LIMIT_MAX` | `1000` | Requests one client address may make per window on any route. |
 | `RATE_LIMIT_AUTH_WINDOW_MS` | `60000` | Window of the tighter shipment-route bound. |
 | `RATE_LIMIT_AUTH_MAX` | `300` | Requests one client address may make per window on the three shipment routes. |
-| `TRUST_PROXY_HOPS` | `0` | How many proxies sit in front of the service, as described in `## Running behind a proxy`. |
-| `TLS_ENABLED` | unset | The operator's declaration that this process is reachable over TLS, in-process or through a terminating proxy. It is the only switch that makes the service send `Strict-Transport-Security`. |
+| `TRUST_PROXY_HOPS` | `0` | How many proxies sit in front of the service, from `0` to `10`, as described in `## Running behind a proxy`. |
+| `TLS_ENABLED` | unset | The operator's declaration that this process is reachable over TLS, in-process or through a terminating proxy. It is the only switch that makes the service send `Strict-Transport-Security`. Set it to `1`, `true`, `yes` or `on`, compared after trimming and ignoring case; anything else — unset, empty, `0`, `false`, a switched-off synonym such as `off` or `no`, or a misspelling — leaves the header off. |
 | `TLS_CERT_FILE` | unset | Path to the certificate chain the listener serves. |
 | `TLS_KEY_FILE` | unset | Path to the private key matched to that certificate. |
 | `TLS_KEY_PASSPHRASE` | unset | Passphrase for an encrypted private key. |
 
 ## Security headers
-Every response carries the header set `helmet` applies — a success, a `400`, a `401`, a `404`, a `409`, a `429` and the router's own `404` alike:
+Every response the service writes carries the header set `helmet` applies — a success, a `400`, a `401`, a `404`, a `409` and a `429` alike:
 
 | Header | Value |
 |---|---|
-| `Content-Security-Policy` | helmet's default policy, minus `upgrade-insecure-requests` |
+| `Content-Security-Policy` | helmet's default policy, minus `upgrade-insecure-requests` — on the responses the service writes; the responses Express's final handler writes carry `default-src 'none'` instead, as described below |
 | `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` — only when `TLS_ENABLED` is set |
 | `X-Content-Type-Options` | `nosniff` |
 | `X-Frame-Options` | `SAMEORIGIN` |
@@ -65,6 +102,8 @@ Every response carries the header set `helmet` applies — a success, a `400`, a
 | `X-Download-Options` | `noopen` |
 | `Origin-Agent-Cluster` | `?1` |
 | `X-XSS-Protection` | `0` |
+
+The responses Express's final handler writes rather than the service — the router's own `404`, and the parser's `400`, `413` and `415` refusals described in `## Input validation` — carry the same set except `Content-Security-Policy`, where the final handler writes `default-src 'none'`: narrower than helmet's policy, admitting no source at all. `test/security-headers.test.js` asserts exactly that value on the router's `404`.
 
 `X-Powered-By` is removed, so no response advertises the framework. The policy keeps helmet's defaults except for `upgrade-insecure-requests`, dropped for the same reason `Strict-Transport-Security` is conditional: it rewrites `http://` subresource requests to `https://` and so asserts a transport this listener may not be serving. Every other directive is left at the package's default, so the set stays current when `helmet` is upgraded.
 
@@ -84,6 +123,8 @@ Two bounds apply, both keyed on the client address:
 
 - every route is bounded by `RATE_LIMIT_MAX` (`1000`) requests per `RATE_LIMIT_WINDOW_MS` (`60000`) window;
 - `POST /shipments`, `GET /shipments/:id` and `POST /shipments/:id/dispatch` carry a tighter bound of `RATE_LIMIT_AUTH_MAX` (`300`) per `RATE_LIMIT_AUTH_WINDOW_MS` (`60000`) window, mounted ahead of the credential check, because each of them runs the whole caller registry through a timing-safe comparison per request.
+
+A window above `2147483647` ms — the largest `express-rate-limit`'s in-memory store accepts — falls back to the default rather than configuring a window the store cannot sweep.
 
 A refused request answers `429 {"error":"too many requests"}` with `Retry-After` in whole seconds, plus the draft-8 `RateLimit` and `RateLimit-Policy` members a well-behaved client can pace itself from.
 
@@ -107,11 +148,11 @@ Every route that accepts a body validates at the boundary, before anything is st
 
 A `quantity` submitted to `POST /shipments` is not checked at the boundary: the handler's own guard owns that refusal and its exact body.
 
-Every refusal that predates these controls is unchanged — `401 {"error":"unauthorized"}`, `404 {"error":"sku not found"}`, `400 {"error":"quantity must be positive"}`, `409 {"error":"duplicate sku"}`, `409 {"error":"insufficient inventory"}`, `404 {"error":"shipment not found"}` and `409 {"error":"shipment cannot be dispatched"}`. On `POST /shipments` the order is: unknown SKU `404`, non-positive `quantity` `400`, invalid payload `400`, insufficient inventory `409` — so a malformed body that also names an unknown SKU still learns nothing about which SKUs exist. On a dispatch it is: credential `401`, invalid `carrier` `400`, unknown or another caller's shipment `404`, shipment no longer dispatchable `409`.
+Every refusal that predates these controls is unchanged — `401 {"error":"unauthorized"}`, `404 {"error":"sku not found"}`, `400 {"error":"quantity must be positive"}`, `409 {"error":"duplicate sku"}`, `409 {"error":"insufficient inventory"}`, `404 {"error":"shipment not found"}` and `409 {"error":"shipment cannot be dispatched"}`. On `POST /shipments` the order is: unknown SKU `404`, non-positive `quantity` `400`, invalid payload `400`, insufficient inventory `409` — so a malformed body that also names an unknown SKU still learns nothing about which SKUs exist. On a dispatch it is: credential `401`, unknown or another caller's shipment `404`, shipment no longer dispatchable `409`, invalid `carrier` `400`.
 
 The identifier on `GET /shipments/:id` is deliberately not shape-checked. A shape check would answer `400` where the route's contract answers `404` for anything that is not the caller's own, turning the identical-404 property into an oracle for identifier shape.
 
-Request bodies are parsed with a declared `100kb` bound, so a larger body is refused by the parser rather than buffered.
+Request bodies are parsed with a declared `100kb` bound, so a larger body is refused by the parser rather than buffered. The parser's refusals are its own, and none of them uses the service's `{"error": …}` envelope: a body over the bound answers `413`, a body whose `Content-Type` declares a charset the parser cannot decode, or whose `Content-Encoding` names an encoding it cannot decode, answers `415`, and a body that is not valid JSON answers `400`. Each is written by Express's final handler as an HTML page, carrying the header set of `## Security headers` with `Content-Security-Policy: default-src 'none'`.
 
 ## HTTPS
 With both `TLS_CERT_FILE` and `TLS_KEY_FILE` set, the service serves TLS in-process through `node:https`:
@@ -124,7 +165,7 @@ WAREHOUSE_API_KEYS='warehouse-a:<high-entropy-secret>' \
 node src/index.js
 ```
 
-`TLS_KEY_PASSPHRASE` supplies the passphrase for an encrypted key and is left unset for an unencrypted one. With either path unset the service serves cleartext exactly as it did before, so local runs are unchanged.
+`TLS_KEY_PASSPHRASE` supplies the passphrase for an encrypted key and is left unset for an unencrypted one. With both paths unset the service serves cleartext exactly as it did before, so local runs are unchanged.
 
 - A plaintext request to the TLS port is not served at all: the handshake fails. There is no redirect and no fallback listener — a redirect would travel in cleartext itself and would confirm the endpoint.
 - Setting only one of the two paths makes the process exit non-zero and name the variable that was left out, rather than silently serving cleartext to an operator who believes TLS is on.
@@ -133,4 +174,4 @@ node src/index.js
 - The certificate and key **must live outside this repository**. This service's `.gitignore` excludes `*.pem`, `*.key`, `*.crt`, `*.p12` and `.env` so key material cannot be committed by accident. Issuance, renewal and custody of a real certificate, and the cipher policy and protocol floor, remain deployment obligations this service does not supply.
 
 ## Deliberate analysis gaps
-The health route (`test/routes.test.js`), the end-to-end journey (`test/e2e/shipment-flow.test.js`) and the shipment authorization tests (`test/security.test.js`) are now covered. Boundary and conflict behaviours (duplicate SKU, insufficient inventory, repeated dispatch) also need tests.
+The health route (`test/routes.test.js`), the end-to-end journey (`test/e2e/shipment-flow.test.js`) and the shipment authorization tests (`test/security.test.js`) are now covered, and so are the duplicate SKU `409`, the insufficient inventory `409` with the stock left untouched and the repeated dispatch — the `409 {"error":"shipment cannot be dispatched"}` a shipment that is no longer dispatchable answers (`test/validation.test.js`). No known conflict-behaviour gap remains.

@@ -25,6 +25,30 @@ const TEST_TIMEOUT_MS = 60000;
 const API_KEYS = 'warehouse-a:token-a,warehouse-b:token-b';
 const AUTH_HEADERS = { authorization: 'Bearer token-a' };
 
+// Every variable that decides the child's transport or its request budgets: src/index.js chooses
+// between http and https from the TLS_* pair, and src/security.js reads the limiter settings and
+// the proxy hop count when it is required. This journey asserts the shipment contract over
+// cleartext, so both are decided here rather than by whatever the shell exports — an ambient TLS
+// pair would move the child to HTTPS and fail every plaintext request, and a low RATE_LIMIT_MAX
+// would turn the journey into 429s. They are stripped, then set deliberately by startService.
+const CHILD_DECIDED_VARIABLES = [
+  'TLS_CERT_FILE',
+  'TLS_KEY_FILE',
+  'TLS_KEY_PASSPHRASE',
+  'TLS_ENABLED',
+  'RATE_LIMIT_WINDOW_MS',
+  'RATE_LIMIT_MAX',
+  'RATE_LIMIT_AUTH_WINDOW_MS',
+  'RATE_LIMIT_AUTH_MAX',
+  'TRUST_PROXY_HOPS',
+];
+
+function childEnv(overrides) {
+  const env = { ...process.env };
+  for (const name of CHILD_DECIDED_VARIABLES) delete env[name];
+  return { ...env, ...overrides };
+}
+
 async function startService() {
   // src/index.js logs the PORT value it read rather than the port it bound, so PORT=0 would
   // leave the ephemeral port unknowable: the parent reserves a free port and hands it over,
@@ -38,9 +62,19 @@ async function startService() {
     });
   });
   const baseUrl = `http://127.0.0.1:${port}`;
+  // The limiter bounds are stated rather than inherited, at the values src/security.js documents as
+  // its defaults: a global 1000 per minute and 300 per minute on the credential routes, both far
+  // above the handful of requests this journey makes, so it can never be throttled by its own run.
   const child = spawn(process.execPath, [ENTRY], {
     cwd: SERVICE_ROOT,
-    env: { ...process.env, PORT: String(port), WAREHOUSE_API_KEYS: API_KEYS },
+    env: childEnv({
+      PORT: String(port),
+      WAREHOUSE_API_KEYS: API_KEYS,
+      RATE_LIMIT_WINDOW_MS: '60000',
+      RATE_LIMIT_MAX: '1000',
+      RATE_LIMIT_AUTH_WINDOW_MS: '60000',
+      RATE_LIMIT_AUTH_MAX: '300',
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 

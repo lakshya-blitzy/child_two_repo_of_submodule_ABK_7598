@@ -3,6 +3,9 @@ const assert = require('node:assert/strict');
 
 const ALLOWED_ORIGIN = 'https://app.example';
 const DISALLOWED_ORIGIN = 'https://evil.example';
+// The SKU the conflict case creates twice, unique to this file so the 409 it asserts is answered by
+// this case's own first creation rather than by a record another case left in the store.
+const DUPLICATE_SKU = 'SKU-HEADERS-DUPLICATE';
 
 // Every setting the controls are built from is read once, when src/security.js is first required, so
 // it has to be in place before the app is required. `node --test` gives each test file its own
@@ -160,6 +163,36 @@ test('every response carries the configured security header set', async () => {
     assert.equal(missing.status, 404);
     assertHeaderSet(missing, 'GET /no-such-route');
     assert.deepEqual(contentSecurityPolicy(missing, 'GET /no-such-route'), ["default-src 'none'"]);
+
+    // A credential refusal. The limiter in front of the credential check answers nothing itself here —
+    // this file's limits are far above its request volume — so the 401 is written by the route's
+    // authentication step, and it has to carry the set for the same reason every other refusal does:
+    // a caller refused for a missing credential still reads the response through a browser.
+    const unauthenticated = await request(`${baseUrl}/shipments`, { method: 'POST' });
+    assert.equal(unauthenticated.status, 401);
+    assert.deepEqual(await unauthenticated.json(), { error: 'unauthorized' });
+    assertHeaderSet(unauthenticated, 'POST /shipments unauthenticated');
+    assertHelmetContentSecurityPolicy(unauthenticated, 'POST /shipments unauthenticated');
+
+    // A conflict refusal, which is the deepest refusal the service shapes itself: the duplicate check
+    // runs in the handler, after the body parser and the boundary validator, so this is the shape that
+    // shows the set reaches the end of the chain rather than only its first middleware. The first
+    // request creates the record and the second is the conflict.
+    const created = await request(`${baseUrl}/inventory`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sku: DUPLICATE_SKU, name: 'Duplicate Widget', quantity: 1 }),
+    });
+    assert.equal(created.status, 201);
+    const duplicate = await request(`${baseUrl}/inventory`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sku: DUPLICATE_SKU, name: 'Duplicate Widget', quantity: 1 }),
+    });
+    assert.equal(duplicate.status, 409);
+    assert.deepEqual(await duplicate.json(), { error: 'duplicate sku' });
+    assertHeaderSet(duplicate, 'POST /inventory duplicate sku');
+    assertHelmetContentSecurityPolicy(duplicate, 'POST /inventory duplicate sku');
   });
 });
 

@@ -100,7 +100,15 @@ function publicShipment(shipment) {
 
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
-app.post('/inventory', validateInventory, (req, res) => {
+app.post('/inventory', (req, res) => {
+  // The validator is called from the handler, as the other two body routes call theirs, and it stays
+  // the first thing this handler does: the guard it replaced sat at the top of the handler body, so
+  // its 400 still precedes the duplicate-SKU 409 exactly as it always has.
+  let payloadValid = false;
+  validateInventory(req, res, () => {
+    payloadValid = true;
+  });
+  if (!payloadValid || res.headersSent) return undefined;
   const { sku, name, quantity, reorderLevel = 5 } = req.body;
   if (inventory.has(sku)) return res.status(409).json({ error: 'duplicate sku' });
   const item = { sku, name, quantity, reorderLevel };
@@ -147,7 +155,7 @@ app.get('/shipments/:id', authLimiter, authenticate, (req, res) => {
   return res.json(publicShipment(shipment));
 });
 
-app.post('/shipments/:id/dispatch', authLimiter, authenticate, validateDispatch, (req, res) => {
+app.post('/shipments/:id/dispatch', authLimiter, authenticate, (req, res) => {
   const shipment = shipments.get(req.params.id);
   // Ownership is decided before the state guard below, so a non-owner cannot learn a
   // record's state from a 409.
@@ -155,6 +163,16 @@ app.post('/shipments/:id/dispatch', authLimiter, authenticate, validateDispatch,
     return res.status(404).json({ error: 'shipment not found' });
   }
   if (shipment.status !== 'created') return res.status(409).json({ error: 'shipment cannot be dispatched' });
+  // The payload validator runs here rather than as a route middleware for the same reason as the
+  // shipment route's: both refusals above have to answer first, so a supplied-but-invalid carrier on
+  // an unknown, another caller's or already-dispatched shipment keeps its 404 or 409, and only a
+  // dispatch that will actually be applied is refused 400. The mutation below is the sole effect, so
+  // no payload reaches it unvalidated.
+  let payloadValid = false;
+  validateDispatch(req, res, () => {
+    payloadValid = true;
+  });
+  if (!payloadValid || res.headersSent) return undefined;
   shipment.status = 'dispatched';
   shipment.carrier = req.body.carrier || 'standard';
   return res.json(publicShipment(shipment));
