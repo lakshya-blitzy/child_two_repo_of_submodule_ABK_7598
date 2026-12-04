@@ -73,6 +73,15 @@ test('parses the allowlist into trimmed exact origins', () => {
     'https://b.example',
   ]);
   assert.deepEqual(parseAllowedOrigins(undefined), []);
+  // `*` is the token a browser reads as allow-every-origin rather than an origin to match, so it is
+  // dropped too: kept, it would turn an allowlist entry into a wildcard grant. Only the bare token
+  // goes — a wildcard-looking host is still a plain origin compared as written.
+  assert.deepEqual(parseAllowedOrigins('*'), []);
+  assert.deepEqual(parseAllowedOrigins('https://a.example,*, https://b.example'), [
+    'https://a.example',
+    'https://b.example',
+  ]);
+  assert.deepEqual(parseAllowedOrigins('*foo,https://*.example'), ['*foo', 'https://*.example']);
 });
 
 test('exports the readers the controls are configured by', () => {

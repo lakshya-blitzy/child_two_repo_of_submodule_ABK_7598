@@ -54,16 +54,22 @@ function readTrustProxyHops(raw) {
   return readIntegerSetting(raw, DEFAULT_TRUST_PROXY_HOPS, 0, MAX_TRUST_PROXY_HOPS);
 }
 
-// The allowlist is a comma-separated list of exact origins, trimmed and with empty entries
-// dropped, so an unset, empty or trailing-comma value permits no cross-origin origin rather than
-// every one. Matching is a plain string comparison: no wildcard, no substring or suffix match and
-// no case folding, which is what keeps an origin such as https://app.example.evil.test out.
+// The allowlist is a comma-separated list of exact origins, trimmed and with empty entries and the
+// `*` wildcard token dropped, so an unset, empty, trailing-comma or wildcard value permits no
+// cross-origin origin rather than every one. `*` is dropped rather than passed through because it
+// is not an origin but the token a browser reads as allow-every-origin, so an entry meant to match
+// no origin would otherwise become a readable-by-any-origin grant; the orders service drops it for
+// the same reason, which is what makes one value mean one thing on both services. Matching is a
+// plain string comparison: no wildcard, no substring or suffix match and no case folding, which is
+// what keeps an origin such as https://app.example.evil.test out.
 function parseAllowedOrigins(raw) {
   const origins = [];
   if (typeof raw !== 'string') return origins;
   for (const entry of raw.split(',')) {
     const trimmed = entry.trim();
     if (!trimmed) continue;
+    // Only the bare token is dropped: https://*.example and *foo are not the wildcard.
+    if (trimmed === '*') continue;
     origins.push(trimmed);
   }
   return origins;

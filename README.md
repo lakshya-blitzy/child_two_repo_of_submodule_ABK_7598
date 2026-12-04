@@ -74,7 +74,7 @@ Every setting below except `WAREHOUSE_API_KEYS` is read once, when the process s
 |---|---|---|
 | `WAREHOUSE_API_KEYS` | unset | The caller registry described in `## Authentication`. Unset means no caller is recognised. |
 | `PORT` | `3000` | The port the listener binds: a whole number from `0` to `65535`, where `0` asks the kernel for a free port and the startup line reports the port actually bound. A value outside that range, or not a whole number, stops the process with a message naming `PORT` rather than starting a listener that serves nobody. |
-| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated, exactly matched origin allowlist. Empty permits no cross-origin origin. |
+| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated, exactly matched origin allowlist. Empty permits no cross-origin origin. A `*` entry is dropped rather than passed through, so a wildcard can never become an allow-all policy. |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Window of the global per-client bound. |
 | `RATE_LIMIT_MAX` | `1000` | Requests one client address may make per window on any route. `0` is accepted and refuses every request, so the bound becomes a closed door rather than a control that is switched off. |
 | `RATE_LIMIT_AUTH_WINDOW_MS` | `60000` | Window of the tighter shipment-route bound. |
