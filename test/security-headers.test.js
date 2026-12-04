@@ -168,6 +168,14 @@ test('applies an exact-match origin allowlist', async () => {
     const allowed = await request(`${baseUrl}/health`, { headers: { origin: ALLOWED_ORIGIN } });
     assert.equal(allowed.status, 200);
     assert.equal(allowed.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN);
+    // This service mints no cookie and keeps no session, so a credentials grant would only let a
+    // browser attach one the service never issued or validated. The member is absent on every
+    // response, granted origin or not.
+    assert.equal(
+      allowed.headers.get('access-control-allow-credentials'),
+      null,
+      'allowed origin: the response grants credentials',
+    );
     // A cache that stored one origin's answer must not replay it to another, so every response names
     // the header it varied on rather than only the responses that carry a grant.
     assert.match(allowed.headers.get('vary') ?? '', /origin/i);
@@ -179,6 +187,11 @@ test('applies an exact-match origin allowlist', async () => {
     assert.equal(disallowed.status, 200);
     assert.deepEqual(await disallowed.json(), { status: 'ok' });
     assert.equal(disallowed.headers.get('access-control-allow-origin'), null);
+    assert.equal(
+      disallowed.headers.get('access-control-allow-credentials'),
+      null,
+      'disallowed origin: the response grants credentials',
+    );
     assert.match(disallowed.headers.get('vary') ?? '', /origin/i);
   });
 });
@@ -200,18 +213,28 @@ test('answers preflight without granting a disallowed origin', async () => {
     // the set lands on this response too: a browser's preflight is not answered without it.
     assertHeaderSet(allowed, 'OPTIONS preflight, allowed origin');
     assert.equal(allowed.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN);
+    assert.equal(
+      allowed.headers.get('access-control-allow-credentials'),
+      null,
+      'OPTIONS preflight, allowed origin: the response grants credentials',
+    );
     const allowedMethods = commaSeparatedSet(
       allowed.headers.get('access-control-allow-methods'),
       (entry) => entry.toUpperCase(),
     );
     assert.ok(allowedMethods.has('GET'), 'preflight does not allow GET');
     assert.ok(allowedMethods.has('POST'), 'preflight does not allow POST');
-    assert.ok(
-      commaSeparatedSet(allowed.headers.get('access-control-allow-headers'), (entry) =>
-        entry.toLowerCase(),
-      ).has('content-type'),
-      'preflight does not allow the content-type header',
+    // Both request headers the service configures, because the option is an explicit array and the
+    // middleware emits every member whatever the request asks for. `authorization` is the one the
+    // three shipment routes read, so a preflight that stopped offering it would break every browser
+    // caller of the only admission-controlled routes in the service.
+    const allowedHeaders = commaSeparatedSet(
+      allowed.headers.get('access-control-allow-headers'),
+      (entry) => entry.toLowerCase(),
     );
+    for (const header of ['content-type', 'authorization']) {
+      assert.ok(allowedHeaders.has(header), `preflight does not allow the ${header} header`);
+    }
     assert.equal(allowed.headers.get('access-control-max-age'), '600');
     assert.match(allowed.headers.get('vary') ?? '', /origin/i);
 
@@ -222,8 +245,14 @@ test('answers preflight without granting a disallowed origin', async () => {
     const disallowed = await request(`${baseUrl}/health`, preflight(DISALLOWED_ORIGIN));
     assert.equal(disallowed.status, 204);
     assert.equal(disallowed.headers.get('access-control-allow-origin'), null);
+    assert.equal(
+      disallowed.headers.get('access-control-allow-credentials'),
+      null,
+      'OPTIONS preflight, disallowed origin: the response grants credentials',
+    );
     assert.match(disallowed.headers.get('access-control-allow-methods') ?? '', /GET/);
     assert.match(disallowed.headers.get('access-control-allow-headers') ?? '', /content-type/i);
+    assert.match(disallowed.headers.get('access-control-allow-headers') ?? '', /authorization/i);
     assert.equal(disallowed.headers.get('access-control-max-age'), '600');
     assert.match(disallowed.headers.get('vary') ?? '', /origin/i);
   });

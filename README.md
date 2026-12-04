@@ -17,7 +17,7 @@ WAREHOUSE_API_KEYS='warehouse-a:<high-entropy-secret>' PORT=3000 node src/index.
 ## Existing tests
 `npm test`
 
-The security controls have their own cases: `test/security-headers.test.js` (header set and origin policy), `test/rate-limit.test.js` (both bounds and the `429`), `test/validation.test.js` (payload refusals) and `test/tls.test.js` (the TLS listener).
+The security controls have their own cases: `test/security-headers.test.js` (header set and origin policy), `test/cors-default-allowlist.test.js` (the default-empty allowlist, which is read at startup and so is exercised in a file of its own), `test/rate-limit.test.js` (both bounds and the `429`), `test/validation.test.js` (payload refusals) and `test/tls.test.js` (the TLS listener).
 
 ## Authentication
 Shipment operations require a bearer credential. `WAREHOUSE_API_KEYS` holds the caller registry: a comma-separated list of `callerId:token` pairs supplied by the operator at process start, for example `warehouse-a:<high-entropy-secret>,warehouse-b:<high-entropy-secret>`. Each token identifies one caller, and a shipment is reachable only by the caller that created it.
