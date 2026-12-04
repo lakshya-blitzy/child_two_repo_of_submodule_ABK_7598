@@ -1,7 +1,31 @@
 const crypto = require('node:crypto');
 const express = require('express');
+const {
+  securityHeaders,
+  corsPolicy,
+  globalLimiter,
+  authLimiter,
+  trustProxyHops,
+} = require('./security');
+const { validateInventory, validateShipment, validateDispatch } = require('./validate');
+
 const app = express();
-app.use(express.json());
+
+// The hop count is applied before anything reads the client address. With no proxy declared the
+// counter keys on the socket peer, so a caller cannot mint a fresh counter per request by
+// inventing an X-Forwarded-For entry; an operator behind a proxy they control declares the hops.
+app.set('trust proxy', trustProxyHops);
+// The order below is what makes the controls hold rather than merely exist: the header set is
+// outermost, so a 429 from the limiter, a 400 from the parser and every route refusal still carry
+// it; the origin policy sits ahead of the limiter so a browser preflight is answered without being
+// charged to the caller's budget or stripped of its allow headers; and the limiter sits ahead of
+// body parsing, so a flood is refused at the cheapest point in the chain.
+app.use(securityHeaders());
+app.use(corsPolicy());
+app.use(globalLimiter);
+// The bound is declared rather than inherited from the parser's default, so the size this service
+// accepts is a setting of its own.
+app.use(express.json({ limit: '100kb' }));
 
 const inventory = new Map();
 const shipments = new Map();
@@ -76,11 +100,8 @@ function publicShipment(shipment) {
 
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
-app.post('/inventory', (req, res) => {
+app.post('/inventory', validateInventory, (req, res) => {
   const { sku, name, quantity, reorderLevel = 5 } = req.body;
-  if (!sku || !name || !Number.isInteger(quantity) || quantity < 0) {
-    return res.status(400).json({ error: 'invalid inventory payload' });
-  }
   if (inventory.has(sku)) return res.status(409).json({ error: 'duplicate sku' });
   const item = { sku, name, quantity, reorderLevel };
   inventory.set(sku, item);
@@ -89,13 +110,25 @@ app.post('/inventory', (req, res) => {
 
 app.get('/inventory', (_req, res) => res.json([...inventory.values()]));
 
-app.post('/shipments', authenticate, (req, res) => {
+// Each shipment route runs the whole caller registry through a timing-safe comparison per request,
+// so the tighter credential-route limiter is mounted ahead of `authenticate` to spend its bound
+// before that work is done.
+app.post('/shipments', authLimiter, authenticate, (req, res) => {
   const { sku, quantity, destination } = req.body;
   const item = inventory.get(sku);
   if (!item) return res.status(404).json({ error: 'sku not found' });
   if (!Number.isInteger(quantity) || quantity <= 0) {
     return res.status(400).json({ error: 'quantity must be positive' });
   }
+  // The payload validator runs here rather than as a route middleware because both refusals above
+  // have to answer first: a malformed request that also names an unknown SKU still answers 404, and
+  // the quantity 400 keeps its exact body. Everything below this line mutates state, so no payload
+  // reaches a mutation unvalidated.
+  let payloadValid = false;
+  validateShipment(req, res, () => {
+    payloadValid = true;
+  });
+  if (!payloadValid || res.headersSent) return undefined;
   if (item.quantity < quantity) return res.status(409).json({ error: 'insufficient inventory' });
   item.quantity -= quantity;
   const id = `SHP-${crypto.randomUUID()}`;
@@ -104,7 +137,7 @@ app.post('/shipments', authenticate, (req, res) => {
   return res.status(201).json(publicShipment(shipment));
 });
 
-app.get('/shipments/:id', authenticate, (req, res) => {
+app.get('/shipments/:id', authLimiter, authenticate, (req, res) => {
   const shipment = shipments.get(req.params.id);
   // One branch for both refusals: a record that is not the caller's answers exactly what an
   // unknown identifier answers, so the route cannot be used to test whether one exists.
@@ -114,7 +147,7 @@ app.get('/shipments/:id', authenticate, (req, res) => {
   return res.json(publicShipment(shipment));
 });
 
-app.post('/shipments/:id/dispatch', authenticate, (req, res) => {
+app.post('/shipments/:id/dispatch', authLimiter, authenticate, validateDispatch, (req, res) => {
   const shipment = shipments.get(req.params.id);
   // Ownership is decided before the state guard below, so a non-owner cannot learn a
   // record's state from a 409.
