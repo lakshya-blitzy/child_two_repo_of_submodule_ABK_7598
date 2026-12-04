@@ -1,5 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+
+// Limiters are built at require time, so set them first; the registry below re-parses per request.
+process.env.RATE_LIMIT_WINDOW_MS = '60000';
+process.env.RATE_LIMIT_MAX = '100000';
+process.env.RATE_LIMIT_AUTH_WINDOW_MS = '60000';
+process.env.RATE_LIMIT_AUTH_MAX = '100000';
+
 const app = require('../src/server');
 
 // The caller registry is read from the process environment and parsed per request, so assigning
@@ -263,7 +270,7 @@ test('T7 refuses a non-owner dispatch of a dispatched record as 404 rather than 
 test('T8 keeps shaped identifiers behind the credential check', async () => {
   await withServer(async (baseUrl) => {
     const shipment = await createShipment(baseUrl, TOKEN_A);
-    // Measured on Express 4.21.2's default non-strict routing: a percent-encoded identifier and
+    // Measured on Express 4.22.3's default non-strict routing: a percent-encoded identifier and
     // a single trailing slash both match the route and decode to the same parameter, so the
     // credential check decides before the identifier is interpreted at all.
     const encoded = shipment.id.replaceAll('-', '%2D');

@@ -1,5 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+
+// Both limiters are constructed when src/security.js is first required, so their settings have to
+// be in place before the app is required. `node --test` gives each test file its own process,
+// which is what makes configuring the process from inside the file safe. The values sit far above
+// this file's request volume: the health assertion must never be answered by a 429 because the
+// shell that started the run exported a limiter setting instead of by the response it inspects.
+process.env.RATE_LIMIT_WINDOW_MS = '60000';
+process.env.RATE_LIMIT_MAX = '100000';
+process.env.RATE_LIMIT_AUTH_WINDOW_MS = '60000';
+process.env.RATE_LIMIT_AUTH_MAX = '100000';
+
 const app = require('../src/server');
 
 // These tests intentionally focus on the health route and a single validation contract.
