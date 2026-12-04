@@ -578,9 +578,23 @@ test('exits non-zero when only half of the TLS pair is configured',
     await assertHalfConfigurationStops({ TLS_KEY_FILE: keyPath }, 'TLS_CERT_FILE');
     // The same misconfiguration expressed with a blank value instead of a missing one: an
     // environment file that templates a variable it means to leave out exports an empty or
-    // whitespace-only string, so that side has to read as unset and the pair stop naming the
-    // variable that was actually left out. Treated as configured, the blank side would reach
-    // fs.readFileSync and end the process in an uncaught ENOENT that names no variable at all.
+    // whitespace-only string, and a path set to one is a configuration error rather than an absent
+    // setting — the operator set the variable, so the intent was TLS. The process therefore stops
+    // naming that variable, exactly as the orders launcher reads the same value, instead of
+    // treating it as unset and leaving a cleartext listener behind.
     await assertHalfConfigurationStops({ TLS_CERT_FILE: ' ', TLS_KEY_FILE: keyPath }, 'TLS_CERT_FILE');
     await assertHalfConfigurationStops({ TLS_CERT_FILE: certPath, TLS_KEY_FILE: '  ' }, 'TLS_KEY_FILE');
+  });
+
+// A blank value is not a half pair — the other path may be absent as well — so it stands as its own
+// case. Every run here stops naming the variable that carries the blank value: nothing supplies a
+// usable certificate path, so a process that read the blank as unset would start a cleartext
+// listener instead of stopping, which is exactly what this case exists to catch.
+test('exits non-zero when a TLS path is set but blank',
+  { timeout: TEST_TIMEOUT_MS },
+  async () => {
+    await assertHalfConfigurationStops({ TLS_CERT_FILE: ' ' }, 'TLS_CERT_FILE');
+    await assertHalfConfigurationStops({ TLS_KEY_FILE: '  ' }, 'TLS_KEY_FILE');
+    // Both blank: the certificate path is read first, so it is the variable the message names.
+    await assertHalfConfigurationStops({ TLS_CERT_FILE: '', TLS_KEY_FILE: '' }, 'TLS_CERT_FILE');
   });

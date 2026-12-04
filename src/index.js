@@ -41,15 +41,23 @@ const port = readPort();
 const onListening = (server) => () =>
   console.log(`warehouse API listening on ${server.address().port}`);
 
-// A path that is absent, not a string, or blank once trimmed is read as unset rather than as a
-// value: an environment file that templates a variable it means to leave out still exports an empty
-// string, and a half-pair check that took one as present would hand it to fs.readFileSync and stop
-// on an uncaught ENOENT instead of naming the variable the operator actually left out. The
-// surrounding whitespace is dropped so it never becomes part of the filename either.
+// A path that is absent, or set to something that is not a string, is read as unset: leaving the
+// variable out is how a launch asks for cleartext, and it stays that way. A value that is present
+// but blank once trimmed is a different thing — the operator set the variable, so the intent was
+// TLS — and it stops the process naming that variable rather than being read as unset and leaving a
+// cleartext listener behind an operator who believes TLS is on. The orders launcher reads these same
+// two names that way, so one templated environment cannot start this service while it stops that
+// one. The surrounding whitespace of a real path is dropped so it never becomes part of the filename
+// either.
 const readPath = (name) => {
   const value = process.env[name];
   if (typeof value !== 'string') return undefined;
-  return value.trim() || undefined;
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    console.error(`${name} is set but blank; refusing to start`);
+    process.exit(1);
+  }
+  return trimmed;
 };
 
 const certFile = readPath('TLS_CERT_FILE');

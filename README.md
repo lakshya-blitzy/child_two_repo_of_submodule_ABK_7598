@@ -81,8 +81,8 @@ Every setting below except `WAREHOUSE_API_KEYS` is read once, when the process s
 | `RATE_LIMIT_AUTH_MAX` | `300` | Requests one client address may make per window on the three shipment routes. `0` is accepted and refuses every request on those routes. |
 | `TRUST_PROXY_HOPS` | `0` | How many proxies sit in front of the service, from `0` to `10`, as described in `## Running behind a proxy`. |
 | `TLS_ENABLED` | unset | The operator's declaration that this process is reachable over TLS, in-process or through a terminating proxy. It is the only switch that makes the service send `Strict-Transport-Security`. Set it to `1`, `true`, `yes` or `on`, compared after trimming and ignoring case; anything else — unset, empty, `0`, `false`, a switched-off synonym such as `off` or `no`, or a misspelling — leaves the header off. |
-| `TLS_CERT_FILE` | unset | Path to the certificate chain the listener serves. |
-| `TLS_KEY_FILE` | unset | Path to the private key matched to that certificate. |
+| `TLS_CERT_FILE` | unset | Path to the certificate chain the listener serves. A value that is set but blank — empty or whitespace only — stops the process with a message naming `TLS_CERT_FILE`, rather than being read as unset. |
+| `TLS_KEY_FILE` | unset | Path to the private key matched to that certificate, read the same way: a value that is set but blank stops the process naming `TLS_KEY_FILE`. |
 | `TLS_KEY_PASSPHRASE` | unset | Passphrase for an encrypted private key. |
 
 ## Security headers
@@ -175,7 +175,7 @@ node src/index.js
 `TLS_KEY_PASSPHRASE` supplies the passphrase for an encrypted key and is left unset for an unencrypted one. With both paths unset the service serves cleartext exactly as it did before, so local runs are unchanged.
 
 - A plaintext request to the TLS port is not served at all: the handshake fails. There is no redirect and no fallback listener — a redirect would travel in cleartext itself and would confirm the endpoint.
-- Setting only one of the two paths makes the process exit non-zero and name the variable that was left out, rather than silently serving cleartext to an operator who believes TLS is on.
+- Setting only one of the two paths, or either of them to a value that is set but blank, makes the process exit non-zero and name the variable at fault, rather than silently serving cleartext to an operator who believes TLS is on. A blank path is a configuration error rather than an unset variable, which is how the orders service's launcher reads the same two names.
 - `TLS_ENABLED` is separate from the file paths because TLS may instead be terminated by a proxy in front of the service. Set it in either case: it is what makes the service send `Strict-Transport-Security`.
 - The bind address does not change. The listener still binds every interface, because serving TLS is a transport decision rather than a network-exposure one.
 - The certificate and key **must live outside this repository**. This service's `.gitignore` excludes `*.pem`, `*.key`, `*.crt`, `*.p12` and `.env` so key material cannot be committed by accident. Issuance, renewal and custody of a real certificate, and the cipher policy and protocol floor, remain deployment obligations this service does not supply.
