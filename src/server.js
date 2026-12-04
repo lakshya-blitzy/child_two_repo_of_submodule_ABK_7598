@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const express = require('express');
+/** Express application that handles the warehouse inventory and shipment HTTP requests. */
 const app = express();
 app.use(express.json());
 
