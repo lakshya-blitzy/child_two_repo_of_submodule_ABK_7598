@@ -3,6 +3,7 @@ const express = require('express');
 const {
   securityHeaders,
   corsPolicy,
+  cacheControl,
   globalLimiter,
   authLimiter,
   trustProxyHops,
@@ -21,6 +22,7 @@ app.set('trust proxy', trustProxyHops);
 // charged to the caller's budget or stripped of its allow headers; and the limiter sits ahead of
 // body parsing, so a flood is refused at the cheapest point in the chain.
 app.use(securityHeaders());
+app.use(cacheControl());
 app.use(corsPolicy());
 app.use(globalLimiter);
 // The bound is declared rather than inherited from the parser's default, so the size this service
@@ -67,16 +69,15 @@ function authenticate(req, res, next) {
   const header = req.headers.authorization;
   const match = typeof header === 'string' ? BEARER_PATTERN.exec(header.trim()) : null;
   if (!match) return res.status(401).json({ error: 'unauthorized' });
-  const presented = Buffer.from(match[1], 'utf8');
+  const presented = crypto.createHash('sha256').update(match[1], 'utf8').digest();
   let caller = null;
   // Every entry is compared and a match is only remembered, so a refusal costs the same work
-  // whether or not one entry matched. timingSafeEqual throws on unequal lengths instead of
-  // returning false, so the byte length is compared first: a throw here would answer 500 and
-  // disclose the expected token length. That per-entry length compare is the residual signal and
-  // it discloses only how many registry tokens share the presented value's length, never a token.
+  // whether or not one entry matched. The comparison runs over fixed-width digests because raw
+  // tokens would have to be length-tested first: timingSafeEqual throws on unequal lengths rather
+  // than returning false, and that separate step would make the cost of a refusal track how many
+  // registry tokens share the presented value's length.
   for (const [callerId, token] of parseApiKeys(process.env.WAREHOUSE_API_KEYS)) {
-    const expected = Buffer.from(token, 'utf8');
-    if (expected.length !== presented.length) continue;
+    const expected = crypto.createHash('sha256').update(token, 'utf8').digest();
     if (crypto.timingSafeEqual(expected, presented)) caller = callerId;
   }
   if (caller === null) return res.status(401).json({ error: 'unauthorized' });
@@ -101,9 +102,8 @@ function publicShipment(shipment) {
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
 app.post('/inventory', (req, res) => {
-  // The validator is called from the handler, as the other two body routes call theirs, and it stays
-  // the first thing this handler does: the guard it replaced sat at the top of the handler body, so
-  // its 400 still precedes the duplicate-SKU 409 exactly as it always has.
+  // The validator runs first, as the other two body routes run theirs, so the 400 it writes keeps
+  // precedence over the duplicate-SKU 409 below.
   let payloadValid = false;
   validateInventory(req, res, () => {
     payloadValid = true;

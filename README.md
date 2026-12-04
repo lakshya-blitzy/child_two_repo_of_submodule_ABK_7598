@@ -19,7 +19,7 @@ WAREHOUSE_API_KEYS='warehouse-a:<high-entropy-secret>' PORT=3000 node src/index.
 ## Existing tests
 `npm test`
 
-The security controls have their own cases: `test/security-headers.test.js` (header set and origin policy), `test/cors-default-allowlist.test.js` (the default-empty allowlist, which is read at startup and so is exercised in a file of its own), `test/rate-limit.test.js` (both bounds and the `429`), `test/validation.test.js` (payload refusals) and `test/tls.test.js` (the TLS listener), plus `test/security-config.test.js` (the configuration readers — `readIntegerSetting`, `parseAllowedOrigins`, `readTlsEnabled` and `readTrustProxyHops` — exercised as pure functions of their raw values, together with the export surface of `src/security.js`; it configures no environment and binds nothing).
+The security controls have their own cases: `test/security-headers.test.js` (header set and origin policy), `test/cors-default-allowlist.test.js` (the default-empty allowlist, which is read at startup and so is exercised in a file of its own), `test/rate-limit.test.js` (both bounds and the `429`), `test/validation.test.js` (payload refusals) and `test/tls.test.js` (the TLS listener), plus `test/security-config.test.js` (the configuration readers — `readIntegerSetting`, `parseAllowedOrigins`, `readTlsEnabled` and `readTrustProxyHops` — exercised as pure functions of their raw values, together with the export surface of `src/security.js`; it configures no environment and binds nothing), `test/error-page.test.js` (the pages Express's final handler writes, asserted stack-free on a listener the entrypoint started), `test/rate-limit-zero.test.js` (a deliberately zero bound, and that it prints no diagnostic) and `test/port.test.js` (`PORT` validation and the port the startup line reports).
 
 ## Verification commands
 Run these from this folder. The listener a check reads from is the one `## Run` launches: the port is whichever `PORT` the process was given, `3000` being the default, and a TLS listener serves that same port over `https`.
@@ -73,12 +73,12 @@ Every setting below except `WAREHOUSE_API_KEYS` is read once, when the process s
 | Variable | Default | Effect |
 |---|---|---|
 | `WAREHOUSE_API_KEYS` | unset | The caller registry described in `## Authentication`. Unset means no caller is recognised. |
-| `PORT` | `3000` | The port the listener binds. |
+| `PORT` | `3000` | The port the listener binds: a whole number from `0` to `65535`, where `0` asks the kernel for a free port and the startup line reports the port actually bound. A value outside that range, or not a whole number, stops the process with a message naming `PORT` rather than starting a listener that serves nobody. |
 | `CORS_ALLOWED_ORIGINS` | empty | Comma-separated, exactly matched origin allowlist. Empty permits no cross-origin origin. |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Window of the global per-client bound. |
-| `RATE_LIMIT_MAX` | `1000` | Requests one client address may make per window on any route. |
+| `RATE_LIMIT_MAX` | `1000` | Requests one client address may make per window on any route. `0` is accepted and refuses every request, so the bound becomes a closed door rather than a control that is switched off. |
 | `RATE_LIMIT_AUTH_WINDOW_MS` | `60000` | Window of the tighter shipment-route bound. |
-| `RATE_LIMIT_AUTH_MAX` | `300` | Requests one client address may make per window on the three shipment routes. |
+| `RATE_LIMIT_AUTH_MAX` | `300` | Requests one client address may make per window on the three shipment routes. `0` is accepted and refuses every request on those routes. |
 | `TRUST_PROXY_HOPS` | `0` | How many proxies sit in front of the service, from `0` to `10`, as described in `## Running behind a proxy`. |
 | `TLS_ENABLED` | unset | The operator's declaration that this process is reachable over TLS, in-process or through a terminating proxy. It is the only switch that makes the service send `Strict-Transport-Security`. Set it to `1`, `true`, `yes` or `on`, compared after trimming and ignoring case; anything else — unset, empty, `0`, `false`, a switched-off synonym such as `off` or `no`, or a misspelling — leaves the header off. |
 | `TLS_CERT_FILE` | unset | Path to the certificate chain the listener serves. |
@@ -102,8 +102,11 @@ Every response the service writes carries the header set `helmet` applies — a 
 | `X-Download-Options` | `noopen` |
 | `Origin-Agent-Cluster` | `?1` |
 | `X-XSS-Protection` | `0` |
+| `Cache-Control` | `no-store` |
 
 The responses Express's final handler writes rather than the service — the router's own `404`, and the parser's `400`, `413` and `415` refusals described in `## Input validation` — carry the same set except `Content-Security-Policy`, where the final handler writes `default-src 'none'`: narrower than helmet's policy, admitting no source at all. `test/security-headers.test.js` asserts exactly that value on the router's `404`.
+
+`Cache-Control: no-store` is the one header in the set no package supplies: a response can carry a caller's shipment record, and Express's weak `ETag` would otherwise leave it conditionally reusable by a browser cache or an intermediary.
 
 `X-Powered-By` is removed, so no response advertises the framework. The policy keeps helmet's defaults except for `upgrade-insecure-requests`, dropped for the same reason `Strict-Transport-Security` is conditional: it rewrites `http://` subresource requests to `https://` and so asserts a transport this listener may not be serving. Every other directive is left at the package's default, so the set stays current when `helmet` is upgraded.
 
@@ -112,7 +115,7 @@ The responses Express's final handler writes rather than the service — the rou
 ## CORS
 `CORS_ALLOWED_ORIGINS` is a comma-separated allowlist matched against the `Origin` header by exact string comparison — no wildcard, no substring or suffix match and no case folding — so an entry of `https://app.example` does not admit `https://app.example.evil.test`. It is empty by default, which permits no cross-origin origin.
 
-The policy allows the two methods the service defines (`GET`, `POST`) and the two request headers its routes read (`authorization`, `content-type`), with credentials off: the service issues no cookie and keeps no session, so allowing credentials would only let a browser attach one the service never issued or validated. Preflight answers are cached for 600 seconds, and `Vary: Origin` is set on every response so an intermediate cache cannot replay one origin's grant to another.
+The policy allows the two methods the service defines (`GET`, `POST`) and the two request headers a browser caller must be allowed to send — `authorization`, the credential the shipment routes read, and `content-type`, which the JSON parser decodes — with credentials off: the service issues no cookie and keeps no session, so allowing credentials would only let a browser attach one the service never issued or validated. Preflight answers are cached for 600 seconds, and `Vary: Origin` is set on every response so an intermediate cache cannot replay one origin's grant to another.
 
 A preflight from an origin outside the allowlist is still answered — `204`, with the allow-methods, allow-headers and max-age members — but without `Access-Control-Allow-Origin`, the member a browser acts on.
 
@@ -123,6 +126,8 @@ Two bounds apply, both keyed on the client address:
 
 - every route is bounded by `RATE_LIMIT_MAX` (`1000`) requests per `RATE_LIMIT_WINDOW_MS` (`60000`) window;
 - `POST /shipments`, `GET /shipments/:id` and `POST /shipments/:id/dispatch` carry a tighter bound of `RATE_LIMIT_AUTH_MAX` (`300`) per `RATE_LIMIT_AUTH_WINDOW_MS` (`60000`) window, mounted ahead of the credential check, because each of them runs the whole caller registry through a timing-safe comparison per request.
+
+`0` is an accepted value for either maximum, not a malformed one: it refuses every request on the routes that bound covers — every route for `RATE_LIMIT_MAX`, the three shipment routes for `RATE_LIMIT_AUTH_MAX` — so the bound becomes a closed door rather than a control that is switched off. No diagnostic is printed for it: a zero bound starts the service with the same output as any other and answers the `429` described below to every request.
 
 A window above `2147483647` ms — the largest `express-rate-limit`'s in-memory store accepts — falls back to the default rather than configuring a window the store cannot sweep.
 
@@ -153,6 +158,8 @@ Every refusal that predates these controls is unchanged — `401 {"error":"unaut
 The identifier on `GET /shipments/:id` is deliberately not shape-checked. A shape check would answer `400` where the route's contract answers `404` for anything that is not the caller's own, turning the identical-404 property into an oracle for identifier shape.
 
 Request bodies are parsed with a declared `100kb` bound, so a larger body is refused by the parser rather than buffered. The parser's refusals are its own, and none of them uses the service's `{"error": …}` envelope: a body over the bound answers `413`, a body whose `Content-Type` declares a charset the parser cannot decode, or whose `Content-Encoding` names an encoding it cannot decode, answers `415`, and a body that is not valid JSON answers `400`. Each is written by Express's final handler as an HTML page, carrying the header set of `## Security headers` with `Content-Security-Policy: default-src 'none'`.
+
+`src/index.js` establishes the production error environment before it builds the app, because Express resolves its error environment once, when the app is created: those pages carry the status and its short reason alone, with no stack trace, no filesystem path and no dependency internals. A `NODE_ENV` supplied at launch is honoured rather than replaced, so `NODE_ENV=development` brings that diagnostic page back — which is why the documented launch leaves the variable unset.
 
 ## HTTPS
 With both `TLS_CERT_FILE` and `TLS_KEY_FILE` set, the service serves TLS in-process through `node:https`:

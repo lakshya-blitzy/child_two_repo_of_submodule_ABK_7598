@@ -21,7 +21,9 @@ const DEFAULT_RATE_LIMIT_AUTH_MAX = 300;
 const MAX_RATE_LIMIT_WINDOW_MS = 2 ** 31 - 1;
 const HSTS_MAX_AGE_SECONDS = 31_536_000;
 const CORS_MAX_AGE_SECONDS = 600;
-// The only methods this service defines, and the only request headers its routes read.
+// The two methods this service defines, and the two request headers a browser caller must be
+// allowed to send: the credential the shipment routes read, and the content type express.json()
+// decodes.
 const CORS_METHODS = ['GET', 'POST'];
 const CORS_ALLOWED_HEADERS = ['authorization', 'content-type'];
 // The service answers every refusal with a single-member envelope, so a throttled request is
@@ -93,14 +95,16 @@ function securityHeaders() {
       useDefaults: true,
       // Exactly one default directive is dropped: upgrade-insecure-requests rewrites http://
       // subresources to https://, asserting a transport in the same way HSTS does on a listener
-      // that may be serving cleartext. The policy itself is kept, because Express's own error
-      // handler renders HTML for malformed JSON and for an oversized body, and a policy that
-      // forbids inline script is what makes that page inert.
+      // that may be serving cleartext. Every other directive is left as the package ships it, so
+      // the policy stays current when helmet is upgraded; the HTML page Express's final handler
+      // writes for a malformed or oversized body carries that handler's own `default-src 'none'`
+      // rather than this policy, so nothing here is what protects that page.
       directives: { upgradeInsecureRequests: null },
     },
     // helmet's default HSTS is on, which would assert TLS on a cleartext listener, so it is
     // disabled outright unless TLS_ENABLED says otherwise; with TLS declared, the one-year value
-    // is written explicitly rather than taken from the package's shorter default.
+    // and includeSubDomains are written out here so the assertion this service sends does not
+    // depend on the package's defaults.
     hsts: tlsEnabled ? { maxAge: HSTS_MAX_AGE_SECONDS, includeSubDomains: true } : false,
   });
 }
@@ -123,17 +127,27 @@ function corsPolicy() {
   });
 
   return function corsPolicyMiddleware(req, res, next) {
-    // The package emits Vary only on the responses where it decides an allow-origin, so the header
-    // is set here for every response: an intermediate cache that stored one origin's allow header
-    // must not replay it to another origin.
+    // The package sets Vary: Origin itself for an origin given as a string or an array, and leaves
+    // it off when the option is `*`, so the header is set here for every response: an intermediate
+    // cache that stored one origin's allow header must not replay it to another origin, whatever
+    // the allowlist becomes.
     res.vary('Origin');
     middleware(req, res, next);
   };
 }
 
-// A custom handler replaces the package's own refusal, so the pacing header is set here: the reset
-// time the limiter recorded on this request, in whole seconds and never below one, or one full
-// window when the store recorded none.
+// A response can carry one caller's shipment record, so it must not be stored by a browser or an
+// intermediary cache; no package in the chain sends that instruction, and Express's own weak ETag
+// would otherwise leave the response conditionally reusable.
+function cacheControl() {
+  return function cacheControlMiddleware(req, res, next) {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  };
+}
+
+// A custom handler replaces the package's own refusal, so the pacing header the package would have
+// sent has to be set here.
 function retryAfterSeconds(req, windowMs) {
   const resetTime = req.rateLimit ? req.rateLimit.resetTime : undefined;
   const remainingMs = resetTime instanceof Date ? resetTime.getTime() - Date.now() : windowMs;
@@ -148,6 +162,15 @@ function createLimiter(windowMs, limit) {
   return rateLimit({
     windowMs,
     limit,
+    // A count of 0 is an accepted setting rather than a malformed one: readIntegerSetting admits it
+    // so an operator can turn a bound into a closed door, and the limiter then refuses every request
+    // on the routes it covers. The package's max-zero check warns about how its own v6 and v7 lines
+    // read that value — a version this service does not run — and reports it as a multi-line stack
+    // through node_modules that an operator reads as a crash, so that one check is turned off for
+    // exactly the zero it describes. Every other check keeps the package's default: the option is
+    // left undefined for any other limit, so the window, header, keying and creation-site checks all
+    // stay in force.
+    validate: limit === 0 ? { limit: false } : undefined,
     // The draft-8 RateLimit and RateLimit-Policy members let a well-behaved client pace itself,
     // and the legacy X-RateLimit-* names are left off so there is one set of headers to honour.
     standardHeaders: 'draft-8',
@@ -193,6 +216,7 @@ const { globalLimiter, authLimiter } = createLimiters();
 module.exports = {
   securityHeaders,
   corsPolicy,
+  cacheControl,
   createLimiters,
   globalLimiter,
   authLimiter,

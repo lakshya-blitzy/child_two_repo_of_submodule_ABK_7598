@@ -27,8 +27,9 @@ const app = require('../src/server');
 // A request that outlives its bound fails the case rather than hanging the run.
 const REQUEST_TIMEOUT_MS = 5000;
 
-// The header values helmet's defaults send. Each is asserted as a value because the control is that
-// every response carries it, not that this service writes it out itself.
+// The header values every response carries — helmet's defaults, plus the cache directive no package
+// in the chain supplies. Each is asserted as a value because the control is that every response
+// carries it, not that this service writes it out itself.
 const EXPECTED_HEADERS = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'SAMEORIGIN',
@@ -40,6 +41,7 @@ const EXPECTED_HEADERS = {
   'x-download-options': 'noopen',
   'origin-agent-cluster': '?1',
   'x-xss-protection': '0',
+  'cache-control': 'no-store',
 };
 
 // helmet's default directives, minus the one the configuration removes deliberately. The policy is
@@ -96,9 +98,9 @@ function contentSecurityPolicy(response, label) {
 }
 
 // The header values every response carries whichever code writes the body: the ten helmet defaults
-// other than the policy, no framework fingerprint, and no transport assertion on a listener that
-// does not serve TLS. `label` names the response under test, so a failure says which shape lost a
-// header.
+// other than the policy, the cache directive no package in the chain supplies, no framework
+// fingerprint, and no transport assertion on a listener that does not serve TLS. `label` names the
+// response under test, so a failure says which shape lost a header.
 function assertHeaderSet(response, label) {
   for (const [name, value] of Object.entries(EXPECTED_HEADERS)) {
     assert.equal(response.headers.get(name), value, `${label}: ${name}`);

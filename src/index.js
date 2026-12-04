@@ -1,13 +1,45 @@
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+
+// Express resolves its error environment once, when the app is created, and hands that value to the
+// final handler that writes the HTML page for a request the JSON parser refuses or for any error
+// nothing else answered. Left unset it is `development`, and that page then carries err.stack —
+// absolute node_modules paths, the dependency frames and the parser's own message — to whichever
+// anonymous caller provoked the refusal. The default is established here, before the app is
+// required, so the launch this runbook documents is the hardened one; a value an operator sets
+// explicitly is left exactly as that operator set it.
+process.env.NODE_ENV = process.env.NODE_ENV || 'production';
+
 const app = require('./server');
 
-const port = process.env.PORT || 3000;
+const DEFAULT_PORT = 3000;
 
-// The port read is what is logged, not the address the listener ends up bound to: a caller that
-// hands over a concrete port has to be able to read it back from the startup line.
-const onListening = () => console.log(`warehouse API listening on ${port}`);
+// A port has to reach listen() as a whole number from 0 to 65535, and anything else has to stop the
+// process here rather than be passed on. Node reads a string that is not a number as the path of a
+// Unix-domain socket, so a mistyped value would create a socket file inside this checkout, print a
+// listening line and serve no TCP client at all — a process that looks healthy and answers nobody.
+// 0 is accepted because it asks the kernel for a free port, and an absent or blank value keeps the
+// documented default of 3000.
+const readPort = () => {
+  const value = process.env.PORT;
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (trimmed === '') return DEFAULT_PORT;
+  const port = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (!Number.isInteger(port) || port > 65535) {
+    console.error('PORT must be a whole number from 0 to 65535 to name the port to bind');
+    process.exit(1);
+  }
+  return port;
+};
+
+const port = readPort();
+
+// The address the listener actually bound is what is logged, not the value that was read: a port of
+// 0 asks the kernel to choose one, so only the bound socket can say which port this process serves
+// on, and an operator who reads the startup line back has to get that answer.
+const onListening = (server) => () =>
+  console.log(`warehouse API listening on ${server.address().port}`);
 
 // A path that is absent, not a string, or blank once trimmed is read as unset rather than as a
 // value: an environment file that templates a variable it means to leave out still exports an empty
@@ -42,12 +74,12 @@ if (certFile && keyFile) {
   // would reach the TLS layer as a passphrase to decrypt with. The certificate and key arrive as
   // file paths the operator supplies at launch, never as values held in the repository.
   const passphrase = process.env.TLS_KEY_PASSPHRASE || undefined;
-  https
-    .createServer(
-      { cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile), passphrase },
-      app,
-    )
-    .listen(port, onListening);
+  const server = https.createServer(
+    { cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile), passphrase },
+    app,
+  );
+  server.listen(port, onListening(server));
 } else {
-  http.createServer(app).listen(port, onListening);
+  const server = http.createServer(app);
+  server.listen(port, onListening(server));
 }

@@ -50,9 +50,10 @@ function childEnv(overrides) {
 }
 
 async function startService() {
-  // src/index.js logs the PORT value it read rather than the port it bound, so PORT=0 would
-  // leave the ephemeral port unknowable: the parent reserves a free port and hands it over,
-  // closing the probe first so the child cannot be handed a port still held here.
+  // The parent reserves a free port and hands it over rather than letting the child pick one: the
+  // port is known before the child is spawned, so the journey can address the service without
+  // reading its startup line. The probe is closed first, so the child cannot be handed a port this
+  // process still holds.
   const port = await new Promise((resolve, reject) => {
     const probe = net.createServer();
     probe.once('error', reject);

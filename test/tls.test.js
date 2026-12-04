@@ -120,9 +120,10 @@ function removeCertificate(material) {
   fs.rmSync(material.directory, { recursive: true, force: true });
 }
 
-// src/index.js logs the PORT value it read rather than the port it bound, so PORT=0 would leave the
-// ephemeral port unknowable: the parent reserves a free port and hands it over, closing the probe
-// first so the child cannot be handed a port this process still holds.
+// The parent reserves a free port and hands it over rather than letting the child pick one: the port
+// is known before the child is spawned, so every case can address the service without reading its
+// startup line. The probe is closed first, so the child cannot be handed a port this process still
+// holds.
 function reservePort() {
   return new Promise((resolve, reject) => {
     const probe = net.createServer();
