@@ -3,7 +3,7 @@
 // otherwise hands the request on untouched: nothing here rewrites `req.body`, so the handler's
 // `reorderLevel = 5` default and its `req.body.carrier || 'standard'` stay the only places those
 // defaults are applied. Only the named fields of each payload are inspected, so a body carrying
-// extra properties is accepted as it is today rather than refused for keys the handlers ignore.
+// extra properties is accepted rather than refused for keys the handlers ignore.
 
 const MAX_AMOUNT = 1_000_000_000;
 const SKU_MIN_LENGTH = 1;

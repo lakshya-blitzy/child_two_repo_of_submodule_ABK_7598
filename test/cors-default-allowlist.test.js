@@ -10,9 +10,10 @@ const PLAUSIBLE_ORIGIN = 'https://app.example';
 // test/security-headers.test.js, whose process configures a non-empty allowlist. `node --test`
 // gives each test file its own process, which is what makes the empty default reachable at all.
 delete process.env.CORS_ALLOWED_ORIGINS;
-// The other two settings that file's sibling sets for the same reason: Strict-Transport-Security is
-// gated on this declaration and this listener serves cleartext, so the transport is removed rather
-// than assumed absent from the shell that started the run.
+// The other settings that follow — TLS_ENABLED and the four RATE_LIMIT_* limits — are stated here
+// too: test/security-headers.test.js states the same ones for the same reasons, and each file states
+// them for itself because src/security.js reads them once, when it is first required. The transport
+// is removed because Strict-Transport-Security is gated on it and this listener serves cleartext.
 delete process.env.TLS_ENABLED;
 // Both limiters are constructed at module load, so their settings are in place before the app is
 // required too. They sit far above this file's request volume: a header assertion must never be

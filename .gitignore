@@ -1,4 +1,5 @@
 # TLS certificate and key material is operator-supplied at launch; it must never be committed.
+# The .env file an operator keeps those paths and other environment values in is ignored here too.
 *.pem
 *.key
 *.crt

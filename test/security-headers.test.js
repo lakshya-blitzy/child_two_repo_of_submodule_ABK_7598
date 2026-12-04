@@ -196,7 +196,7 @@ test('every response carries the configured security header set', async () => {
   });
 });
 
-test('applies an exact-match origin allowlist', async () => {
+test('grants only the configured origin', async () => {
   await withServer(async (baseUrl) => {
     const allowed = await request(`${baseUrl}/health`, { headers: { origin: ALLOWED_ORIGIN } });
     assert.equal(allowed.status, 200);
