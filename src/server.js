@@ -89,6 +89,7 @@ app.post('/inventory', (req, res) => {
 
 app.get('/inventory', (_req, res) => res.json([...inventory.values()]));
 
+/** Takes the quantity out of stock, records the shipment under the caller, and answers 201 with its public view. */
 app.post('/shipments', authenticate, (req, res) => {
   const { sku, quantity, destination } = req.body;
   const item = inventory.get(sku);
